@@ -243,6 +243,8 @@ hyperagent setup
 
 ## Trading Strategies
 
+All five strategies are disabled by default because none made money after fees in replay; set `HYPERAGENT_ENABLED_STRATEGIES` (comma-separated keys: `trend_follower`, `momentum`, `funding_carry`, `volatility_breakout`, `pairs_reversion`) to enable one for testing.
+
 | Strategy | What it does |
 |----------|-------------|
 | **Trend Follower** | 4h ADX and EMA trend with pullback entries and ATR-based stops |
@@ -289,6 +291,7 @@ hyperagent
 |----------|----------|-------------|
 | `HL_MAIN_ADDRESS` | Yes | Your main wallet address (0x…, public) |
 | `HL_AGENT_PRIVATE_KEY` | Yes | Agent wallet private key from Hyperliquid — **never your main key** |
+| `HYPERAGENT_ENABLED_STRATEGIES` | No | Comma-separated strategy keys allowed to open trades (`trend_follower`, `momentum`, `funding_carry`, `volatility_breakout`, `pairs_reversion`). Empty by default — all strategies disabled |
 | `HYPERAGENT_ENV_FILE` | No | Override config file location |
 | `HYPERAGENT_STATE_FILE` | No | Override where positions and trade history are saved (default `~/.config/hyperagent/state-testnet.json`). The log file `hyperagent.log` sits beside it |
 

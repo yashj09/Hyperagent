@@ -11,6 +11,7 @@ from textual.containers import Container
 from textual.widgets import Static, DataTable
 from rich.text import Text
 
+from hyperagent import config
 from hyperagent.core.state import AgentState
 from hyperagent.tui.render import fmt_pnl, fmt_price, sync_rows
 
@@ -92,7 +93,12 @@ class TradeJournalScreen(Container):
         # glance, which is the worst possible first impression. Replace
         # with an explicit "no trades yet" state instead of fake stats.
         if closed_count == 0 and open_count == 0:
-            if self.state.is_running:
+            if self.state.active_strategy not in config.ENABLED_STRATEGIES:
+                output.append(
+                    "  No trades yet — strategies are disabled by default.",
+                    style="dim italic",
+                )
+            elif self.state.is_running:
                 output.append(
                     "  No trades yet — strategy running, waiting for signal...",
                     style="dim italic",

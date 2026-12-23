@@ -8,7 +8,12 @@ _tmp = tempfile.mkdtemp(prefix="hyperagent-tests-")
 # Must happen before hyperagent.config is imported: it loads .env on import.
 os.environ["HYPERAGENT_ENV_FILE"] = os.path.join(_tmp, "missing.env")
 os.environ["HYPERAGENT_STATE_FILE"] = os.path.join(_tmp, "state.json")
-for _k in ("HL_AGENT_PRIVATE_KEY", "HL_MAIN_ADDRESS", "TESTNET_PRIVATE_KEY"):
+for _k in (
+    "HL_AGENT_PRIVATE_KEY",
+    "HL_MAIN_ADDRESS",
+    "TESTNET_PRIVATE_KEY",
+    "HYPERAGENT_ENABLED_STRATEGIES",
+):
     os.environ.pop(_k, None)
 
 import pytest  # noqa: E402
@@ -35,3 +40,11 @@ def _restore_config():
     yield
     for k, v in before.items():
         setattr(config, k, v)
+
+
+@pytest.fixture
+def enabled_strategies(monkeypatch):
+    """Enable all known strategies (and the test stub) for tests that need entries."""
+    monkeypatch.setattr(
+        config, "ENABLED_STRATEGIES", config.KNOWN_STRATEGIES | {"stub"}
+    )

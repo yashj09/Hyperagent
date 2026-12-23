@@ -1,6 +1,8 @@
 """Orchestration tests: entries, exits, reconciliation, restart."""
 
 import asyncio
+import importlib
+import logging
 import threading
 import time
 from dataclasses import replace
@@ -275,7 +277,7 @@ async def until(condition, timeout=5.0):
 # Entry gates
 # ---------------------------------------------------------------------------
 
-def test_entry_opens_protected_position_sized_on_exchange_price(make_app):
+def test_entry_opens_protected_position_sized_on_exchange_price(make_app, enabled_strategies):
     app = make_app()
     app._handle_signal(signal())
     (pos,) = app.state.positions
@@ -307,7 +309,7 @@ def _open(app):
     (_open, "duplicate_coin"),
 ])
 @pytest.mark.parametrize("sig", [signal("ETH"), pair_signal()], ids=["primary", "hedge"])
-def test_entry_refused_for_unsafe_coin(make_app, setup, reason, sig):
+def test_entry_refused_for_unsafe_coin(make_app, enabled_strategies, setup, reason, sig):
     app = make_app()
     setup(app)
     app._handle_signal(sig)
@@ -316,7 +318,7 @@ def test_entry_refused_for_unsafe_coin(make_app, setup, reason, sig):
 
 
 @pytest.mark.parametrize("closed", [False, True])
-def test_one_trade_per_bar_and_coin(make_app, closed):
+def test_one_trade_per_bar_and_coin(make_app, enabled_strategies, closed):
     app = make_app()
     first = position("BTC", sig=signal("BTC", bar_ts=1000))
     if closed:
@@ -332,7 +334,7 @@ def test_one_trade_per_bar_and_coin(make_app, closed):
         assert app.client.orders == []
 
 
-def test_pair_needs_two_free_position_slots(make_app):
+def test_pair_needs_two_free_position_slots(make_app, enabled_strategies):
     app = make_app()
     config.MAX_CONCURRENT_POSITIONS = 2
     app.state.positions.append(position("SOL", entry=5.0))
@@ -343,14 +345,14 @@ def test_pair_needs_two_free_position_slots(make_app):
     assert len(app.state.positions) == 2
 
 
-def test_signal_generated_before_stop_is_not_traded(make_app):
+def test_signal_generated_before_stop_is_not_traded(make_app, enabled_strategies):
     app = make_app()
     app.state.is_running = False
     app._handle_signal(signal())
     assert app.client.orders == []
 
 
-def test_entries_stop_when_sync_goes_stale(make_app):
+def test_entries_stop_when_sync_goes_stale(make_app, enabled_strategies):
     app = make_app()
     app._last_sync -= app_module.MAX_SYNC_AGE + 1
     app._handle_signal(signal())
@@ -359,7 +361,7 @@ def test_entries_stop_when_sync_goes_stale(make_app):
 
 
 @pytest.mark.parametrize("offset,log", [(37, "37s ahead"), (-12, "12s behind"), (None, "its time")])
-def test_wrong_clock_blocks_entries_and_says_so(make_app, offset, log):
+def test_wrong_clock_blocks_entries_and_says_so(make_app, enabled_strategies, offset, log):
     app = make_app()
     app.client.clock_offset = offset
     for _ in range(2):
@@ -373,7 +375,7 @@ def test_wrong_clock_blocks_entries_and_says_so(make_app, offset, log):
     assert len(app.state.positions) == 1
 
 
-def test_rejected_order_is_not_resent_every_tick(make_app):
+def test_rejected_order_is_not_resent_every_tick(make_app, enabled_strategies):
     app = make_app()
     app.client.reject = {"BTC"}
     app._handle_signal(signal())
@@ -382,7 +384,7 @@ def test_rejected_order_is_not_resent_every_tick(make_app):
     assert rejections(app) == ["cooldown"]
 
 
-def test_fill_with_lost_reply_is_tracked_at_once(make_app):
+def test_fill_with_lost_reply_is_tracked_at_once(make_app, enabled_strategies):
     app = make_app()
     app.client.lost_reply = {"BTC"}
     app._handle_signal(signal("BTC", "SHORT"))
@@ -392,7 +394,7 @@ def test_fill_with_lost_reply_is_tracked_at_once(make_app):
     assert app.state.pending_entries == []
 
 
-def test_order_lost_together_with_the_network_is_settled_later(make_app):
+def test_order_lost_together_with_the_network_is_settled_later(make_app, enabled_strategies):
     app = make_app()
     app.client.lost_reply = {"BTC"}
     app.client.on_fill = lambda coin: setattr(app.client, "down", True)
@@ -415,7 +417,7 @@ def test_order_lost_together_with_the_network_is_settled_later(make_app):
     assert len(app.state.positions) == 2
 
 
-def test_order_that_never_arrived_is_forgotten(make_app):
+def test_order_that_never_arrived_is_forgotten(make_app, enabled_strategies):
     app = make_app()
     app.client.never_arrives = {"BTC"}
     app.client.on_prepare = lambda coin: setattr(app.client, "down", coin == "BTC")
@@ -431,7 +433,7 @@ def test_order_that_never_arrived_is_forgotten(make_app):
 
 
 @pytest.mark.parametrize("filled", [True, False])
-def test_lost_hedge_reply(make_app, filled):
+def test_lost_hedge_reply(make_app, enabled_strategies, filled):
     app = make_app()
     app.client.lost_reply = {"ETH"} if filled else set()
     app.client.never_arrives = set() if filled else {"ETH"}
@@ -464,7 +466,7 @@ def test_primary_does_not_wait_forever_for_its_hedge(make_app):
 
 
 @pytest.mark.parametrize("filled", [True, False])
-def test_killed_between_order_and_reply(make_app, filled):
+def test_killed_between_order_and_reply(make_app, enabled_strategies, filled):
     """The state file must already know the order when it leaves."""
     app = make_app()
     app.client.never_arrives = set() if filled else {"BTC"}
@@ -511,7 +513,7 @@ def _quit(app):
 
 @pytest.mark.parametrize("when", ["prices", "leverage"])
 @pytest.mark.parametrize("press", [_stop, _quit])
-def test_no_order_after_stop_or_quit(make_app, monkeypatch, press, when):
+def test_no_order_after_stop_or_quit(make_app, enabled_strategies, monkeypatch, press, when):
     app = make_app()
     if when == "leverage":
         app.client.on_prepare = lambda coin: press(app)
@@ -525,20 +527,20 @@ def test_no_order_after_stop_or_quit(make_app, monkeypatch, press, when):
     assert app.state.pending_entries == []
 
 
-def test_no_order_on_an_old_signal(make_app):
+def test_no_order_on_an_old_signal(make_app, enabled_strategies):
     app = make_app()
     app._handle_signal(signal(timestamp=time.time() - app_module.MAX_SIGNAL_AGE - 1))
     assert app.client.orders == []
 
 
-def test_stop_does_not_leave_half_a_pair(make_app):
+def test_stop_does_not_leave_half_a_pair(make_app, enabled_strategies):
     app = make_app()
     app.client.on_fill = lambda coin: _stop(app)
     app._handle_signal(pair_signal())
     assert [p.coin for p in app.state.positions] == ["BTC", "ETH"]
 
 
-def test_hedge_is_not_sent_if_primary_is_gone(make_app):
+def test_hedge_is_not_sent_if_primary_is_gone(make_app, enabled_strategies):
     app = make_app()
 
     def prepare(coin):
@@ -550,7 +552,7 @@ def test_hedge_is_not_sent_if_primary_is_gone(make_app):
 
 
 @pytest.mark.parametrize("full_from", ["start", "send"])
-def test_disk_full_blocks_entries(make_app, monkeypatch, full_from):
+def test_disk_full_blocks_entries(make_app, enabled_strategies, monkeypatch, full_from):
     app = make_app()
 
     def fail(state):
@@ -585,7 +587,7 @@ def tick(app, *sigs):
     return [o[0] for o in app.client.orders]
 
 
-def test_next_best_coin_trades_in_the_same_tick(make_app, monkeypatch):
+def test_next_best_coin_trades_in_the_same_tick(make_app, enabled_strategies, monkeypatch):
     app = make_app()
     monkeypatch.setattr(app.risk, "check_correlation_guard", lambda coin, _: coin != "BTC")
     app.state.untracked_coins = {"ETH"}
@@ -595,7 +597,7 @@ def test_next_best_coin_trades_in_the_same_tick(make_app, monkeypatch):
     assert app.state.silent_tick_count == 0
 
 
-def test_unlisted_coin_does_not_hide_the_next_one(make_app):
+def test_unlisted_coin_does_not_hide_the_next_one(make_app, enabled_strategies):
     app = make_app()
     del app.client.prices["BTC"]
     assert tick(app, signal("BTC"), signal("ETH")) == ["ETH"]
@@ -604,14 +606,14 @@ def test_unlisted_coin_does_not_hide_the_next_one(make_app):
     assert tick(app, signal("BTC")) == ["ETH", "BTC"]  # listed again
 
 
-def test_account_wide_refusal_ends_the_tick(make_app):
+def test_account_wide_refusal_ends_the_tick(make_app, enabled_strategies):
     app = make_app()
     app.state.daily_pnl = -1000.0
     assert tick(app, signal("BTC"), signal("ETH")) == []
     assert rejections(app) == ["daily_loss_or_maxpos"]
 
 
-def test_stubborn_strategy_cannot_loop_forever(make_app):
+def test_stubborn_strategy_cannot_loop_forever(make_app, enabled_strategies):
     app = make_app()
     app.state.untracked_coins = {"BTC"}
     strategy = StubStrategy()
@@ -627,7 +629,7 @@ def test_stubborn_strategy_cannot_loop_forever(make_app):
 # Failure handling after a fill
 # ---------------------------------------------------------------------------
 
-def test_position_without_native_stop_is_closed_and_retried(make_app):
+def test_position_without_native_stop_is_closed_and_retried(make_app, enabled_strategies):
     app = make_app()
     app.client.stop_ok = False
     app.client.close_fails = True
@@ -641,7 +643,7 @@ def test_position_without_native_stop_is_closed_and_retried(make_app):
     assert exits(app) == [("BTC", "no_native_stop")]
 
 
-def test_failed_hedge_unwinds_primary_through_risk(make_app):
+def test_failed_hedge_unwinds_primary_through_risk(make_app, enabled_strategies):
     app = make_app()
     app.client.reject = {"ETH"}
     app.client.close_fails = True
@@ -655,7 +657,7 @@ def test_failed_hedge_unwinds_primary_through_risk(make_app):
     assert exits(app) == [("BTC", "hedge_failed")]
 
 
-def test_undersized_hedge_sends_no_order(make_app, monkeypatch):
+def test_undersized_hedge_sends_no_order(make_app, enabled_strategies, monkeypatch):
     app = make_app()
     real = app.risk.calculate_position_size
     monkeypatch.setattr(app.risk, "calculate_position_size",
@@ -664,7 +666,7 @@ def test_undersized_hedge_sends_no_order(make_app, monkeypatch):
     assert app.client.orders == []
 
 
-def test_pair_opens_both_legs(make_app):
+def test_pair_opens_both_legs(make_app, enabled_strategies):
     app = make_app()
     app._handle_signal(pair_signal())
     assert [(p.coin, p.side, p.pair_id) for p in app.state.positions] == [
@@ -672,7 +674,7 @@ def test_pair_opens_both_legs(make_app):
     assert app.client.stops == ["BTC", "ETH"]
 
 
-def test_hedge_is_closed_if_primary_vanished_meanwhile(make_app):
+def test_hedge_is_closed_if_primary_vanished_meanwhile(make_app, enabled_strategies):
     app = make_app()
 
     def filled(coin):
@@ -686,7 +688,7 @@ def test_hedge_is_closed_if_primary_vanished_meanwhile(make_app):
 
 @pytest.mark.parametrize("ratio,kept", [(0.2, False), (0.89, False), (0.91, True)])
 @pytest.mark.parametrize("lost", [False, True], ids=["reply", "settled later"])
-def test_partly_filled_hedge(make_app, ratio, kept, lost):
+def test_partly_filled_hedge(make_app, enabled_strategies, ratio, kept, lost):
     app = make_app()
     app.client.fill_ratio = {"ETH": ratio}
     if lost:
@@ -781,7 +783,7 @@ def test_sleep_ignores_a_clock_set_back(make_app, monkeypatch):
     assert sum(slept) == pytest.approx(5)
 
 
-def test_clock_set_back_does_not_hide_a_dead_sync(make_app, monkeypatch):
+def test_clock_set_back_does_not_hide_a_dead_sync(make_app, enabled_strategies, monkeypatch):
     app = make_app()
     real_time, real_monotonic = time.time, time.monotonic
     monkeypatch.setattr(app_module.time, "time", lambda: real_time() - 3600)
@@ -823,7 +825,7 @@ def kill(app):
 
 
 @pytest.mark.parametrize("sig", [signal, pair_signal])
-def test_kill_aborts_an_entry_that_is_not_sent_yet(make_app, sig):
+def test_kill_aborts_an_entry_that_is_not_sent_yet(make_app, enabled_strategies, sig):
     app = make_app()
     app.client.on_prepare = lambda coin: kill(app)
     app._handle_signal(sig())
@@ -834,7 +836,7 @@ def test_kill_aborts_an_entry_that_is_not_sent_yet(make_app, sig):
 
 
 @pytest.mark.parametrize("sig", [signal, pair_signal])
-def test_kill_closes_an_entry_that_lands_after_it(make_app, sig):
+def test_kill_closes_an_entry_that_lands_after_it(make_app, enabled_strategies, sig):
     app = make_app()
     app.client.on_fill = lambda coin: kill(app)  # filled, but the reply is not here yet
     app._handle_signal(sig())
@@ -842,7 +844,7 @@ def test_kill_closes_an_entry_that_lands_after_it(make_app, sig):
     assert app.client.live == {} and exits(app) == [("BTC", "manual")]
 
 
-def test_kill_that_cannot_close_a_late_entry_protects_and_retries_it(make_app):
+def test_kill_that_cannot_close_a_late_entry_protects_and_retries_it(make_app, enabled_strategies):
     app = make_app()
     app.client.close_fails = True
     app.client.on_fill = lambda coin: kill(app)
@@ -853,7 +855,7 @@ def test_kill_that_cannot_close_a_late_entry_protects_and_retries_it(make_app):
     assert app.client.live == {} and app.state.positions == []
 
 
-def test_kill_reaches_an_unsettled_entry_even_after_a_restart(make_app):
+def test_kill_reaches_an_unsettled_entry_even_after_a_restart(make_app, enabled_strategies):
     app = make_app()
     app.client.lost_reply = {"BTC"}
     app.client.on_fill = lambda coin: setattr(app.client, "down", True)
@@ -949,7 +951,7 @@ def test_adopting_past_stop_or_target_does_not_trigger_at_once(make_app, szi, pr
 # The real app, headless
 # ---------------------------------------------------------------------------
 
-def test_no_entry_before_first_successful_sync(make_app):
+def test_no_entry_before_first_successful_sync(make_app, enabled_strategies):
     app = make_app(ready=False)
     app.client.down = True
     app.strategies = {app.state.active_strategy: StubStrategy(signal())}
@@ -1078,8 +1080,9 @@ def test_reconcile_modal(make_app, monkeypatch, tmp_path, action):
     app.client.live = {"BTC": {"szi": -2.0, "entry_px": 101.0}}
 
     async def run():
-        async with app.run_test():
+        async with app.run_test() as pilot:
             await until(lambda: isinstance(app.screen, ReconcileModal))
+            await pilot.pause()
             assert "HL_RECONCILE_ON_BOOT=1" in env.read_text()  # not answered yet
             app.screen.dismiss({"BTC": action})
             await until(lambda: "[RECONCILE] Done" in logs(app))
@@ -1140,19 +1143,21 @@ def test_failed_reconcile_changes_nothing_and_asks_again(make_app, monkeypatch):
     app.client.live = {"BTC": {"szi": 1.0, "entry_px": 100.0}}
 
     async def run():
-        async with app.run_test():
+        async with app.run_test() as pilot:
             await until(lambda: isinstance(app.screen, ReconcileModal))
+            await pilot.pause()
             app.client.down = True
             app.screen.dismiss({"BTC": "close"})
             await until(lambda: "will ask again" in logs(app))
             assert app.client.closed == []
             app.client.down = False
             await until(lambda: isinstance(app.screen, ReconcileModal))
+            await pilot.pause()
 
     asyncio.run(run())
 
 
-def test_restart_restores_positions_history_and_cooldown(make_app):
+def test_restart_restores_positions_history_and_cooldown(make_app, enabled_strategies):
     app = make_app()
     app.state.daily_pnl = -12.5
     app.state.trade_history.append(record(position("ETH", entry=10.0), 11.0))
@@ -1275,9 +1280,217 @@ def test_oversized_or_tiny_hedge_sends_no_order(make_app):
     assert app.state.positions == []
 
 
-def test_kill_with_a_fast_clock_does_not_block_entries_after_it_is_corrected(make_app):
+def test_kill_with_a_fast_clock_does_not_block_entries_after_it_is_corrected(make_app, enabled_strategies):
     app = make_app()
     app.state.killed_at = time.time() + 3600
     app._account_cycle()
     app._handle_signal(signal("BTC", timestamp=time.time() + 1))
     assert [p.coin for p in app.state.positions] == ["BTC"]
+
+
+# ---------------------------------------------------------------------------
+# Strategy enablement gate
+# ---------------------------------------------------------------------------
+
+def test_default_enables_no_strategies(monkeypatch):
+    assert config.ENABLED_STRATEGIES == frozenset()
+    try:
+        for val in (None, "", "   , , "):
+            if val is None:
+                monkeypatch.delenv("HYPERAGENT_ENABLED_STRATEGIES", raising=False)
+            else:
+                monkeypatch.setenv("HYPERAGENT_ENABLED_STRATEGIES", val)
+            importlib.reload(config)
+            assert config.ENABLED_STRATEGIES == frozenset()
+            assert isinstance(config.ENABLED_STRATEGIES, frozenset)
+    finally:
+        monkeypatch.delenv("HYPERAGENT_ENABLED_STRATEGIES", raising=False)
+        importlib.reload(config)
+
+
+def test_enabled_strategies_unknown_names_warn_and_are_ignored(monkeypatch, caplog):
+    try:
+        monkeypatch.setenv(
+            "HYPERAGENT_ENABLED_STRATEGIES",
+            " momentum , bogus , TREND_FOLLOWER , , funding_carry ",
+        )
+        with caplog.at_level(logging.WARNING, logger="hyperagent.config"):
+            importlib.reload(config)
+        assert config.ENABLED_STRATEGIES == frozenset({"momentum", "funding_carry"})
+        warnings = " ".join(r.getMessage() for r in caplog.records)
+        assert "bogus" in warnings and "TREND_FOLLOWER" in warnings
+        assert "bogus" not in config.ENABLED_STRATEGIES
+        assert "TREND_FOLLOWER" not in config.ENABLED_STRATEGIES
+
+        caplog.clear()
+        monkeypatch.setenv("HYPERAGENT_ENABLED_STRATEGIES", "nonexistent")
+        with caplog.at_level(logging.WARNING, logger="hyperagent.config"):
+            importlib.reload(config)
+        assert config.ENABLED_STRATEGIES == frozenset()
+        assert any("nonexistent" in r.getMessage() for r in caplog.records)
+    finally:
+        monkeypatch.delenv("HYPERAGENT_ENABLED_STRATEGIES", raising=False)
+        importlib.reload(config)
+
+
+def test_entry_gate_refuses_disabled_strategy_directly(make_app):
+    assert config.ENABLED_STRATEGIES == frozenset()
+    app = make_app()
+    sig = signal("BTC", strategy="momentum")
+    assert app._entry_blocker(sig) == "strategy_disabled"
+    assert app._handle_signal(sig) == "strategy_disabled"
+    assert app.client.orders == []
+    assert app.state.positions == []
+    assert rejections(app) == ["strategy_disabled"]
+
+
+def test_strategy_worker_does_not_generate_signals_for_disabled_strategy(make_app, monkeypatch):
+    assert config.ENABLED_STRATEGIES == frozenset()
+    config.STRATEGY_POLL_INTERVAL = 0
+    app = make_app(ready=False)
+    calls = 0
+    exit_checks = 0
+
+    class CountingStrategy(StubStrategy):
+        async def generate_signal(self, state):
+            nonlocal calls
+            calls += 1
+            return await super().generate_signal(state)
+
+    app.strategies[app.state.active_strategy] = CountingStrategy(
+        signal("BTC", strategy=app.state.active_strategy)
+    )
+    real_exits = app._run_strategy_exits
+
+    def track_exits():
+        nonlocal exit_checks
+        real_exits()
+        exit_checks += 1
+
+    monkeypatch.setattr(app, "_run_strategy_exits", track_exits)
+    app.state.is_running = True
+
+    async def run():
+        async with app.run_test():
+            await until(lambda: exit_checks >= 3)
+
+    asyncio.run(run())
+    assert calls == 0
+    assert app.state.last_tick is None
+    assert app.client.orders == []
+
+
+def test_enabled_strategy_still_trades_while_others_stay_blocked(make_app, monkeypatch):
+    monkeypatch.setattr(config, "ENABLED_STRATEGIES", frozenset({"momentum"}))
+    app = make_app()
+    assert app._handle_signal(signal("BTC", strategy="trend_follower")) == "strategy_disabled"
+    assert app.client.orders == []
+
+    assert app._handle_signal(signal("BTC", strategy="momentum")) is None
+    assert [(p.coin, p.signal.strategy) for p in app.state.positions] == [("BTC", "momentum")]
+    assert app.client.stops == ["BTC"]
+
+
+def test_exits_stops_sync_and_kill_work_for_disabled_strategy_positions(make_app):
+    assert config.ENABLED_STRATEGIES == frozenset()
+    app = make_app(ready=False)
+    app.client.prices.update({"AVAX": 20.0})
+    app.strategies["funding_carry"] = StubStrategy(exit_reason="funding normalized")
+    hold(
+        app,
+        position("BTC", entry=100.0, sig=signal("BTC", strategy="trend_follower")),
+        position("ETH", entry=10.0, sig=signal("ETH", strategy="momentum")),
+        position("SOL", entry=5.0, sig=signal("SOL", strategy="funding_carry")),
+        position("AVAX", entry=20.0, sig=signal("AVAX", strategy="pairs_reversion")),
+    )
+
+    app._account_cycle()
+    assert app.state.untracked_coins == set()
+    assert len(app.state.positions) == 4
+
+    # Hard stop on BTC + advance ETH high-water mark below TP (12.0) so trail rises.
+    app.client.prices["BTC"] = 50.0
+    app.client.prices["ETH"] = 11.5
+    monitor_cycle(app)
+    assert exits(app) == [("BTC", "stop_loss")]
+
+    # Trailing stop on ETH (raised above 11.0 when price hit 11.5).
+    app.client.prices["ETH"] = 11.0
+    monitor_cycle(app)
+    assert exits(app) == [("BTC", "stop_loss"), ("ETH", "trailing_stop")]
+
+    # Strategy exit (should_exit) on SOL.
+    app._run_strategy_exits()
+    assert exits(app) == [
+        ("BTC", "stop_loss"),
+        ("ETH", "trailing_stop"),
+        ("SOL", "funding normalized"),
+    ]
+
+    # Kill switch on AVAX.
+    kill(app)
+    assert exits(app) == [
+        ("BTC", "stop_loss"),
+        ("ETH", "trailing_stop"),
+        ("SOL", "funding normalized"),
+        ("AVAX", "manual"),
+    ]
+    assert app.state.positions == [] and app.client.live == {}
+
+
+def test_app_boots_sane_with_nothing_enabled(make_app):
+    from textual.widgets import Button
+
+    assert config.ENABLED_STRATEGIES == frozenset()
+    app = make_app(ready=False)
+
+    async def run():
+        async with app.run_test() as pilot:
+            await until(lambda: app._last_sync)
+            app._refresh_display()
+            await pilot.pause()
+            status = str(app.query_one("#status-bar").render())
+            tick = str(app.query_one("#strategy-tick-panel").render())
+            btn = app.query_one("#strategy-start-btn", Button)
+            assert "DISABLED" in status and "RUNNING" not in status
+            assert "disabled" in tick and "HYPERAGENT_ENABLED_STRATEGIES" in tick
+            assert btn.disabled is True
+            assert app.state.is_running is False
+
+    asyncio.run(run())
+    assert app.client.orders == []
+
+
+def test_switching_to_disabled_strategy_while_running_stops_new_entries(make_app, monkeypatch):
+    from textual.widgets import Button, Select
+
+    monkeypatch.setattr(config, "ENABLED_STRATEGIES", frozenset({"momentum"}))
+    app = make_app(ready=False)
+    app.strategies["momentum"] = StubStrategy()
+    app.strategies["funding_carry"] = StubStrategy(signal("ETH", strategy="funding_carry"))
+
+    async def run():
+        async with app.run_test() as pilot:
+            await until(lambda: app._last_sync)
+            app.state.is_running = True
+            app._refresh_display()
+            await pilot.pause()
+            assert app.query_one("#strategy-start-btn", Button).disabled is False
+
+            app.query_one("#strategy-select", Select).value = "funding_carry"
+            await pilot.pause()
+            app._refresh_display()
+            await pilot.pause()
+
+            assert app.state.active_strategy == "funding_carry"
+            assert app.state.is_running is False
+            assert app.state.active_suggestions == []
+            assert app.query_one("#strategy-start-btn", Button).disabled is True
+            status = str(app.query_one("#status-bar").render())
+            tick_panel = str(app.query_one("#strategy-tick-panel").render())
+            assert "DISABLED" in status and "RUNNING" not in status
+            assert "disabled" in tick_panel and "no signal" not in tick_panel
+
+    asyncio.run(run())
+    assert app._handle_signal(signal("ETH", strategy="funding_carry")) == "strategy_disabled"
+    assert app.client.orders == []

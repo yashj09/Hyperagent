@@ -124,6 +124,8 @@ class StrategyConfigScreen(Container):
                     variant="success",
                 )
 
+        yield Static("", id="strategy-disabled-notice")
+
         # Enabled-assets row: one Switch per coin in the app's universe.
         # Toggling rebuilds config.MONITORED_ASSETS in place — strategies
         # read this attribute at signal-generation time so the change
@@ -171,6 +173,7 @@ class StrategyConfigScreen(Container):
         table.add_columns("Parameter", "Value")
         table.zebra_stripes = True
         self._populate_params_table(self.state.active_strategy)
+        self._sync_start_button()
         # Start hidden — we only know whether to show it once we have
         # tick data, and we never have any at mount time.
         self.query_one("#suggestions-panel", Static).display = False
@@ -237,11 +240,19 @@ class StrategyConfigScreen(Container):
         # Select also reports its initial value on mount: not a switch.
         if event.select.id == "strategy-select" and strategy != self.state.active_strategy:
             self.state.active_strategy = strategy
+            if self.state.is_running and strategy not in config.ENABLED_STRATEGIES:
+                self.state.is_running = False
+                self.state.status_message = "Stopped"
+                self.state.add_log(
+                    f"[STRATEGY] Stopped new entries: {strategy} is disabled"
+                )
 
             desc_widget = self.query_one("#strategy-description", Static)
             desc_widget.update(STRATEGY_DESCRIPTIONS.get(strategy, ""))
 
             self._populate_params_table(strategy)
+            self._sync_start_button()
+            self._update_suggestions()
             # App.on_strategy_config_screen_strategy_changed resets
             # coaching state (state.silent_tick_count / active_suggestions)
             # so _update_suggestions() will naturally hide the panel on
@@ -264,21 +275,40 @@ class StrategyConfigScreen(Container):
                 # Coaching state cleared by
                 # App.on_strategy_config_screen_strategy_toggled; the
                 # panel auto-hides on the next UI refresh.
-            else:
+            elif self._strategy_enabled():
                 self.state.is_running = True
                 self.state.status_message = "Running"
                 self.state.add_log(
                     f"[STRATEGY] Started: {self.state.active_strategy}"
                 )
+            else:
+                self._sync_start_button()
+                return
 
             self._sync_start_button()
             self.post_message(self.StrategyToggled(self.state.is_running))
 
+    def _strategy_enabled(self) -> bool:
+        return self.state.active_strategy in config.ENABLED_STRATEGIES
+
     def _sync_start_button(self) -> None:
-        running = self.state.is_running
+        enabled = self._strategy_enabled()
+        running = self.state.is_running and enabled
         btn = self.query_one("#strategy-start-btn", Button)
+        btn.disabled = not enabled
         btn.label = "Stop Strategy" if running else "Start Strategy"
         btn.variant = "error" if running else "success"
+
+        notice = self.query_one("#strategy-disabled-notice", Static)
+        if enabled:
+            notice.display = False
+        else:
+            notice.update(
+                "Disabled because no strategy made money after costs; "
+                f"set HYPERAGENT_ENABLED_STRATEGIES={self.state.active_strategy} "
+                "to enable for testing."
+            )
+            notice.display = True
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         """A parameter row was activated (click or Enter). Open the edit modal."""
@@ -370,10 +400,11 @@ class StrategyConfigScreen(Container):
         """
         panel = self.query_one("#suggestions-panel", Static)
 
-        # No coaching when the agent isn't running, or when the worker
-        # decided nothing is actionable (both lists empty).
+        # No coaching when the agent isn't running, the strategy is disabled,
+        # or when the worker decided nothing is actionable (both lists empty).
         if (
             not self.state.is_running
+            or not self._strategy_enabled()
             or (
                 not self.state.active_suggestions
                 and not self.state.active_alternatives

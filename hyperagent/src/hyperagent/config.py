@@ -86,6 +86,34 @@ if _legacy_testnet_key and not HL_AGENT_PRIVATE_KEY:
 # by app.py after the reconcile modal runs once.
 HL_RECONCILE_ON_BOOT = os.getenv("HL_RECONCILE_ON_BOOT", "") == "1"
 
+# Strategies are disabled by default: none made money after costs in replay.
+# Opt in explicitly via HYPERAGENT_ENABLED_STRATEGIES (comma-separated keys).
+KNOWN_STRATEGIES: frozenset[str] = frozenset({
+    "trend_follower",
+    "momentum",
+    "funding_carry",
+    "volatility_breakout",
+    "pairs_reversion",
+})
+
+
+def _parse_enabled_strategies(raw: str) -> frozenset[str]:
+    names = [part.strip() for part in raw.split(",") if part.strip()]
+    unknown = sorted(set(names) - KNOWN_STRATEGIES)
+    if unknown:
+        logger.warning(
+            "Ignoring unknown strategy name(s) in HYPERAGENT_ENABLED_STRATEGIES: %s "
+            "(valid: %s)",
+            ", ".join(unknown),
+            ", ".join(sorted(KNOWN_STRATEGIES)),
+        )
+    return frozenset(name for name in names if name in KNOWN_STRATEGIES)
+
+
+ENABLED_STRATEGIES: frozenset[str] = _parse_enabled_strategies(
+    os.getenv("HYPERAGENT_ENABLED_STRATEGIES", "")
+)
+
 MONITORED_ASSETS = ["BTC", "ETH", "SOL", "DOGE", "XRP", "SUI", "AVAX", "LINK"]
 
 # Scout-tier gate: the lowest composite score at which a strategy will emit a

@@ -146,6 +146,8 @@ class HyperAgentApp(App):
         self.state.add_log(
             f"[INIT] Strategies: {', '.join(self.strategies.keys())}"
         )
+        enabled = ", ".join(sorted(config.ENABLED_STRATEGIES)) or "none"
+        self.state.add_log(f"[INIT] Enabled strategies: {enabled}")
         self.state.add_log(f"[INIT] Default strategy: {self.state.active_strategy}")
 
     # ------------------------------------------------------------------
@@ -418,7 +420,11 @@ class HyperAgentApp(App):
 
                 strategy_name = self.state.active_strategy
                 strategy = self.strategies.get(strategy_name)
-                if not self.state.is_running or not strategy:
+                if (
+                    not self.state.is_running
+                    or not strategy
+                    or strategy_name not in config.ENABLED_STRATEGIES
+                ):
                     self._interruptible_sleep(1)
                     continue
 
@@ -474,7 +480,8 @@ class HyperAgentApp(App):
                 break
             self.state.skip_coins = self.state.skip_coins | {signal.coin}
 
-        self._update_coaching_surface(fired)
+        if self.state.is_running and self.state.active_strategy == strategy_name:
+            self._update_coaching_surface(fired)
 
     def _update_coaching_surface(self, signal_fired: bool) -> None:
         """Maintain state.silent_tick_count + state.active_suggestions.
@@ -574,6 +581,8 @@ class HyperAgentApp(App):
 
     def _entry_blocker(self, signal: Signal) -> Optional[str]:
         """Return why this signal must not be traded, or None."""
+        if signal.strategy not in config.ENABLED_STRATEGIES:
+            return "strategy_disabled"
         if not self.state.is_running or self._shutting_down:
             return "stopped"
         if self.state.pending_entries:
@@ -1314,6 +1323,9 @@ class HyperAgentApp(App):
         self.state.add_log(
             f"[STRATEGY] Switched to: {event.strategy}"
         )
+        if self.state.is_running and event.strategy not in config.ENABLED_STRATEGIES:
+            self.state.is_running = False
+            self.state.status_message = "Stopped"
         # Invalidate the old strategy's tick record so the dashboard shows
         # "awaiting first scan" instead of a stale tick from the previous
         # strategy (which would display the wrong strategy name and gate
@@ -1376,8 +1388,11 @@ class HyperAgentApp(App):
                 return
 
             has_coaching = bool(
-                self.state.active_suggestions
-                or self.state.active_alternatives
+                self.state.active_strategy in config.ENABLED_STRATEGIES
+                and (
+                    self.state.active_suggestions
+                    or self.state.active_alternatives
+                )
             )
             desired = (
                 self._STRATEGY_TAB_BADGE_LABEL

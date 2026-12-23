@@ -163,7 +163,7 @@ def test_ticker_shows_change_since_session_start():
 # --- tick panel --------------------------------------------------------------
 
 
-def test_closest_miss_is_described_not_scored():
+def test_closest_miss_is_described_not_scored(enabled_strategies):
     tick = TickDiagnostics(strategy="pairs_reversion", gate_rejections={"zscore_beyond_stop": 1})
     tick.note_candidate("BTC/ETH", 112, "z=+4.48 corr=0.80")
     state = AgentState(is_running=True, last_tick=tick, last_tick_time=time.time())
@@ -273,7 +273,7 @@ def test_mounting_is_not_a_strategy_switch_and_blank_is_impossible():
     ui(StrategyConfigScreen(state), go)
 
 
-def test_switching_while_running_keeps_running():
+def test_switching_while_running_keeps_running(enabled_strategies):
     state = AgentState(is_running=True)
 
     async def go(app, pilot):
@@ -286,7 +286,7 @@ def test_switching_while_running_keeps_running():
     ui(StrategyConfigScreen(state), go)
 
 
-def test_start_button_follows_state_changed_elsewhere():
+def test_start_button_follows_state_changed_elsewhere(enabled_strategies):
     state = AgentState()
 
     async def go(app, pilot):
@@ -394,7 +394,7 @@ def test_advice_only_names_gates_the_strategies_emit():
     assert set(tuning_advice._ADVICE) == set(STRATEGY_SPECS)
 
 
-def test_advice_wording_is_neutral():
+def test_advice_wording_is_neutral(enabled_strategies):
     for table in tuning_advice._ADVICE.values():
         for advice in table.values():
             assert "55" not in advice.rationale
@@ -503,7 +503,7 @@ def test_nothing_on_the_dashboard_is_hidden_or_overlapping():
     ui(DashboardScreen(state), go)
 
 
-def test_journal_summary_and_param_table_have_room():
+def test_journal_summary_and_param_table_have_room(enabled_strategies):
     state = AgentState(is_running=True, silent_tick_count=40)
     state.active_suggestions = _gated("momentum", "adx_below_gate")
 
@@ -711,3 +711,94 @@ def test_every_css_id_and_class_is_used():
     names = set(re.findall(r"[#.]([a-z][\w-]*)", css))
     textual_own = {n for n in names if n.startswith("datatable--")}
     assert not {n for n in names - textual_own if n not in source}
+
+
+# --- disabled strategy UI ----------------------------------------------------
+
+
+def test_disabled_strategy_ui_start_state_and_params_viewable():
+    assert config.ENABLED_STRATEGIES == frozenset()
+    state = AgentState()
+
+    async def go(app, pilot):
+        btn = app.query_one("#strategy-start-btn", Button)
+        notice = app.query_one("#strategy-disabled-notice", Static)
+        select = app.query_one("#strategy-select", Select)
+        assert btn.disabled is True
+        assert str(btn.label) == "Start Strategy"
+        assert notice.display is True
+        assert "HYPERAGENT_ENABLED_STRATEGIES=momentum" in text(notice)
+
+        await pilot.click("#strategy-start-btn")
+        assert state.is_running is False
+
+        # Switching to another disabled strategy keeps Start disabled but shows its params.
+        select.value = "pairs_reversion"
+        await pilot.pause()
+        labels = [r[0] for r in rows(app.query_one("#strategy-params-table", DataTable))]
+        assert "Z-Score Entry" in labels
+        assert btn.disabled is True
+        assert "HYPERAGENT_ENABLED_STRATEGIES=pairs_reversion" in text(notice)
+
+    ui(StrategyConfigScreen(state), go)
+
+
+def test_enabled_strategy_enables_start_and_switching_to_disabled_stops(monkeypatch):
+    monkeypatch.setattr(config, "ENABLED_STRATEGIES", frozenset({"momentum"}))
+    state = AgentState(active_strategy="momentum")
+
+    async def go(app, pilot):
+        btn = app.query_one("#strategy-start-btn", Button)
+        notice = app.query_one("#strategy-disabled-notice", Static)
+        select = app.query_one("#strategy-select", Select)
+
+        assert btn.disabled is False
+        assert notice.display is False
+
+        await pilot.click("#strategy-start-btn")
+        assert state.is_running is True
+        assert str(btn.label) == "Stop Strategy"
+
+        # Switching from running enabled strategy to a disabled one stops entries.
+        select.value = "funding_carry"
+        await pilot.pause()
+        assert state.active_strategy == "funding_carry"
+        assert state.is_running is False
+        assert btn.disabled is True
+        assert str(btn.label) == "Start Strategy"
+        assert notice.display is True
+        assert "HYPERAGENT_ENABLED_STRATEGIES=funding_carry" in text(notice)
+
+    ui(StrategyConfigScreen(state), go)
+
+
+def test_dashboard_and_strategy_hide_running_and_suggestions_when_disabled():
+    assert config.ENABLED_STRATEGIES == frozenset()
+    tick = TickDiagnostics(strategy="momentum", gate_rejections={"adx_below_gate": 5})
+    state = AgentState(
+        active_strategy="momentum",
+        is_running=True,
+        last_tick=tick,
+        last_tick_time=time.time(),
+        silent_tick_count=40,
+        active_suggestions=_gated("momentum", "adx_below_gate"),
+        active_alternatives=["BTC funding +0.0500%/h is above threshold"],
+    )
+
+    async def check_dashboard(app, pilot):
+        app.query_one(DashboardScreen).refresh_data(state)
+        status = text(app.query_one("#status-bar"))
+        tick_text = text(app.query_one("#strategy-tick-panel"))
+        assert "DISABLED" in status and "RUNNING" not in status
+        assert "disabled" in tick_text
+        assert "Looser gate" not in tick_text
+        assert "BTC funding" not in tick_text
+        assert "no signal" not in tick_text
+
+    async def check_strategy(app, pilot):
+        app.query_one(StrategyConfigScreen).refresh_state(state)
+        assert app.query_one("#suggestions-panel", Static).display is False
+        assert app.query_one("#strategy-start-btn", Button).disabled is True
+
+    ui(DashboardScreen(state), check_dashboard)
+    ui(StrategyConfigScreen(state), check_strategy)

@@ -166,6 +166,18 @@ Tab.-active {
     min-width: 16;
 }
 
+#strategy-start-btn:disabled {
+    background: #21262d;
+    color: #8b949e;
+}
+
+#strategy-disabled-notice {
+    color: #d29922;
+    padding: 0 1;
+    height: auto;
+    margin-bottom: 1;
+}
+
 #strategy-description {
     background: #161b22;
     border: solid #30363d;

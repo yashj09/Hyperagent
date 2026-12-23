@@ -54,10 +54,11 @@ class StatusBar(Static):
         output.append(strategy_label, style="bold white")
         output.append("  •  ", style="dim")
 
-        # Status: RUNNING / IDLE. RUNNING means the strategy worker is
-        # actually evaluating; IDLE means the user hasn't hit Start yet.
+        # Status: DISABLED / RUNNING / IDLE.
         output.append("Status: ", style="dim")
-        if state.is_running:
+        if state.active_strategy not in config.ENABLED_STRATEGIES:
+            output.append("DISABLED", style="bold #8b949e")
+        elif state.is_running:
             output.append("RUNNING", style="bold #3fb950")
         else:
             output.append("IDLE", style="bold #d29922")
@@ -111,6 +112,15 @@ class StrategyTickPanel(Static):
     def update_tick(self, state: AgentState):
         output = Text()
         output.append("Tick: ", style="dim")
+
+        if state.active_strategy not in config.ENABLED_STRATEGIES:
+            output.append("disabled", style="dim")
+            output.append(
+                "  — entries off by default (set HYPERAGENT_ENABLED_STRATEGIES to test)",
+                style="dim",
+            )
+            self.update(output)
+            return
 
         if not state.is_running:
             output.append("stopped", style="dim")
