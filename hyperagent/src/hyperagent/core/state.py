@@ -18,7 +18,6 @@ class Signal:
     score: float  # 0-100
     confidence: str  # "HIGH", "MEDIUM", "LOW"
     reason: str
-    ai_reasoning: Optional[str] = None
     timestamp: float = field(default_factory=time.time)
     stop_loss_pct: Optional[float] = None
     take_profit_pct: Optional[float] = None
@@ -26,11 +25,16 @@ class Signal:
     position_size_usd: Optional[float] = None
     hedge_coin: Optional[str] = None
     hedge_direction: Optional[str] = None
+    # Hedge notional per 1 USD of the primary leg (log-price regression slope).
+    hedge_ratio: Optional[float] = None
     # pair_id: shared identifier for multi-leg trades (pairs reversion).
     # When both legs carry the same pair_id, risk.py closes both atomically
     # when either one trips its trailing stop — prevents one leg exiting
     # and leaving the other naked-directional.
     pair_id: Optional[str] = None
+    # Open-time (ms) of the closed candle this signal came from. One bar may
+    # open at most one trade per coin; None for non-candle strategies.
+    bar_ts: Optional[int] = None
 
 
 @dataclass
@@ -45,7 +49,15 @@ class TradeRecord:
     signal: Signal
     entry_time: float
     exit_time: float
-    ai_reasoning: Optional[str] = None
+    fees: float = 0.0       # round-trip fees in USD; already deducted from pnl
+    exit_reason: str = ""   # e.g. "trailing_stop", "take_profit", "exchange"
+    # Which exchange fills this record accounts for, so none is booked twice:
+    # all fills of our own closing order, or these (fill id -> size).
+    order_id: Optional[str] = None
+    fills: Dict[str, float] = field(default_factory=dict)
+    # What is still an estimate until the next syncs look it up: "fee", "funding"
+    # or "fills" (nothing proves this close yet).
+    unsettled: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -64,6 +76,21 @@ class ActivePosition:
     unrealized_pnl: float = 0.0
     # Echoed from signal.pair_id on open. None for standalone positions.
     pair_id: Optional[str] = None
+
+
+@dataclass
+class PendingEntry:
+    """An entry order whose outcome is not known yet.
+
+    Saved to disk before the order is sent, so that a lost reply or a killed
+    process cannot leave a live position nobody manages.
+    """
+
+    signal: Signal
+    cloid: str
+    size: float
+    is_hedge: bool
+    created_at: float
 
 
 @dataclass
@@ -108,10 +135,6 @@ class TickDiagnostics:
     # strategy explicitly blocked itself (e.g. funding waiting for
     # settlement window).
     blocker: Optional[str] = None
-    # Bedrock latency in ms for the most recent AI reasoning call, if any.
-    # Zero means no AI call was made this tick (either AI off, or no
-    # signal met the reasoning threshold).
-    ai_latency_ms: int = 0
 
     def reject(self, gate: str, count: int = 1) -> None:
         """Record a gate rejection by code."""
@@ -126,7 +149,6 @@ class TickDiagnostics:
 
     def summary(self) -> str:
         """One-line text summary for the log. Compact on purpose."""
-        ai_suffix = f" (AI +{self.ai_latency_ms}ms)" if self.ai_latency_ms else ""
         if self.blocker:
             # [waiting] prefix makes it clear to users this isn't an error —
             # the strategy is intentionally idle until the named condition.
@@ -135,20 +157,19 @@ class TickDiagnostics:
             return (
                 f"SIGNAL {self.signal_direction} {self.signal_coin} "
                 f"score={self.signal_score:.0f}"
-            ) + ai_suffix
+            )
         gates = ", ".join(
             f"{k}={v}" for k, v in sorted(self.gate_rejections.items())
         )
         top = ""
         if self.top_candidate_coin:
             top = (
-                f" | top: {self.top_candidate_coin} "
-                f"score={self.top_candidate_score:.0f}"
+                f" | closest: {self.top_candidate_coin} "
+                f"{self.top_candidate_detail}"
             )
         return (
             f"no signal | evaluated={self.coins_evaluated}{top}"
             + (f" | {gates}" if gates else "")
-            + ai_suffix
         )
 
     @property
@@ -164,16 +185,16 @@ class AgentState:
     prices: Dict[str, float] = field(default_factory=dict)
     funding_rates: Dict[str, float] = field(default_factory=dict)
     open_interest: Dict[str, float] = field(default_factory=dict)
+    funding_updated: float = 0.0  # wall time funding_rates was last refreshed
 
     # Strategy
     active_strategy: str = "momentum"
-    ai_enabled: bool = False
-    active_signals: list = field(default_factory=list)
 
     # Trading
     positions: list = field(default_factory=list)  # List[ActivePosition]
     trade_history: list = field(default_factory=list)  # List[TradeRecord]
     daily_pnl: float = 0.0
+    daily_date: str = ""  # UTC YYYY-MM-DD that daily_pnl belongs to
     total_trades: int = 0
     winning_trades: int = 0
 
@@ -186,11 +207,10 @@ class AgentState:
     atr: Dict[str, float] = field(default_factory=dict)
     last_trade_time: Dict[str, float] = field(default_factory=dict)
 
-    # HypeDexer liquidation cascade v2 stats (per coin)
+    # Liquidation cascade v2 stats (per coin); empty until a source is wired up
     # Values are CoinLiquidationStats objects (imported lazily to avoid cycle)
     liquidation_stats: Dict[str, object] = field(default_factory=dict)
     liquidation_stats_updated: float = 0.0
-    liquidation_24h_summary: Optional[Dict] = None
 
     # Rejected-signal audit trail (for post-mortem analysis)
     rejected_signals: Deque = field(default_factory=lambda: deque(maxlen=200))
@@ -206,6 +226,33 @@ class AgentState:
     # position is left alone and strategies skip trading the coin until
     # restart. Populated by the reconciliation modal, read in run_strategy.
     reconciliation_ignored: Set[str] = field(default_factory=set)
+
+    # Coins with an exchange position we are not managing. Entries are refused:
+    # Hyperliquid nets per coin, so trading them would corrupt both positions.
+    untracked_coins: Set[str] = field(default_factory=set)
+
+    # USD value of those positions. They share our margin, so they count
+    # towards the exposure cap.
+    untracked_notional: float = 0.0
+
+    # Entry orders sent (or about to be) whose outcome is unknown. No other
+    # entry may start while there is one.
+    pending_entries: List[PendingEntry] = field(default_factory=list)
+
+    # Coins strategies must skip in the current tick: not listed on the trading
+    # network, or already refused by a gate. Lets the next-best coin through.
+    skip_coins: Set[str] = field(default_factory=set)
+
+    # Coins with a close order in flight, so the stop monitor, kill switch and
+    # strategy exits cannot close (and record) the same position twice.
+    closing: Set[str] = field(default_factory=set)
+
+    # Wall time of the last kill switch. Entries on older signals must not open.
+    killed_at: float = 0.0
+
+    # Set by the stop monitor, consumed by the UI. Workers must never wait for
+    # the UI thread: a stalled terminal would stall the stops.
+    flash_stop_loss: bool = False
 
     # Status
     is_running: bool = False
@@ -229,8 +276,7 @@ class AgentState:
     #
     # Stored as raw Suggestion objects (not formatted strings) so each
     # renderer can pick its own format (compact vs. full). Empty list =
-    # no coaching needed (strategy firing, silent < threshold, or AI off
-    # wouldn't matter — suggestions are strategy-driven).
+    # no coaching needed (strategy firing, or silent < threshold).
     active_suggestions: list = field(default_factory=list)
     # "Try strategy X" hints, already rendered to string. Only populated
     # after SUGGESTIONS_STALE_TICKS_STRONG ticks silent.
@@ -241,6 +287,9 @@ class AgentState:
 
     # Log
     log_lines: Deque = field(default_factory=lambda: deque(maxlen=100))
+    # Lines ever logged. The deque drops old lines, so readers must track their
+    # position against this counter, not against len(log_lines).
+    log_total: int = 0
 
     # Re-entrant lock for thread-safe mutation of positions, trade_history,
     # daily_pnl, rejected_signals, last_trade_time. Re-entrant so the same
@@ -252,7 +301,9 @@ class AgentState:
 
     def add_log(self, message: str):
         timestamp = time.strftime("%H:%M:%S")
-        self.log_lines.append(f"[{timestamp}] {message}")
+        with self._lock:
+            self.log_lines.append(f"[{timestamp}] {message}")
+            self.log_total += 1
 
     def add_rejected_signal(self, signal: "Signal", reason: str) -> None:
         """Record a rejected signal for analysis."""

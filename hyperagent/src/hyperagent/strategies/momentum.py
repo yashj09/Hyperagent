@@ -3,7 +3,7 @@ Enhanced Momentum strategy — weighted 6-signal scoring system.
 
 Replaces the old equal-weight voting with research-calibrated weighted
 scoring, ADX gate, multi-timeframe confirmation, and momentum-oriented
-indicator logic (not reversal).
+indicator logic (not reversal). Uses closed candles only.
 
 Signals (100 total):
   RSI(8) momentum (40/60 thresholds): 20 pts
@@ -13,21 +13,20 @@ Signals (100 total):
   Volume-weighted 12h momentum:       15 pts
   4h EMA trend confirmation:          15 pts
 
-Gate: ADX(14) > 20 required (no signals in choppy markets).
+Gate: ADX(14) >= MOMENTUM_ADX_GATE (no signals in choppy markets).
 """
 
-import asyncio
 import logging
-import time
-from typing import Optional, Dict, List
+from typing import List, Optional
 
 import pandas as pd
 import ta
 from hyperliquid.info import Info
 
 from hyperagent import config
+from hyperagent.core.candle_cache import CandleCache
 from hyperagent.core.state import AgentState, Signal
-from hyperagent.strategies.base import BaseStrategy
+from hyperagent.strategies.base import BaseStrategy, has_nan
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +35,7 @@ class MomentumStrategy(BaseStrategy):
 
     def __init__(self, mainnet_info: Info, candle_cache=None):
         self.info = mainnet_info
-        self.candle_cache = candle_cache
+        self.candle_cache = candle_cache or CandleCache(mainnet_info)
 
     @property
     def name(self) -> str:
@@ -47,13 +46,22 @@ class MomentumStrategy(BaseStrategy):
         return (
             "Weighted 6-signal scoring: RSI, MACD+slope, EMA crossover, "
             "BB %B, volume-momentum, 4h confirmation. ADX gate filters "
-            "choppy markets. Score >= 60 to trigger."
+            "choppy markets."
         )
 
     async def generate_signal(self, state: AgentState) -> Optional[Signal]:
         best_signal: Optional[Signal] = None
         best_score: float = 0
         diag = self.tick
+        unavailable = self.unavailable_coins(state)
+        # EMAs need about 3x their period before the arbitrary starting value
+        # stops mattering, so grow the window when the user raises a period.
+        count = max(
+            config.MOMENTUM_CANDLE_COUNT,
+            3 * config.MOMENTUM_EMA_SLOW,
+            3 * (config.MOMENTUM_MACD_SLOW + config.MOMENTUM_MACD_SIGNAL),
+        )
+        htf_count = max(config.MOMENTUM_HTF_CANDLE_COUNT, 3 * config.TREND_EMA_SLOW)
 
         for coin in config.MONITORED_ASSETS:
             price = state.prices.get(coin)
@@ -64,20 +72,35 @@ class MomentumStrategy(BaseStrategy):
             if diag:
                 diag.coins_evaluated += 1
 
+            if coin in unavailable:
+                if diag:
+                    diag.reject("unavailable")
+                continue
+
             # Regime gate: skip ranging markets entirely. Momentum trades lose
             # systematically in chop; regime detector marks these.
-            regime = state.regime.get(coin)
+            regime = state.regime.get(coin, "unknown")
+            if regime == "unknown":
+                if diag:
+                    diag.reject("regime_unknown")
+                continue
             if regime == "ranging":
                 if diag:
                     diag.reject("regime_ranging")
                 continue
 
-            candles = await self._fetch_candles(
-                coin, config.MOMENTUM_CANDLE_INTERVAL, config.MOMENTUM_CANDLE_COUNT
+            candles = await self.candle_cache.get(
+                coin, config.MOMENTUM_CANDLE_INTERVAL, count
             )
             if not candles or len(candles) < 30:
                 if diag:
                     diag.reject("candles_missing")
+                continue
+
+            bar_ts = candles[-1]["t"]
+            if self.traded_on_bar(state, coin, bar_ts):
+                if diag:
+                    diag.reject("already_traded_bar")
                 continue
 
             closes = pd.Series([float(c["c"]) for c in candles])
@@ -95,15 +118,19 @@ class MomentumStrategy(BaseStrategy):
                     )
                 continue
 
-            bull_score, bear_score, details = self._compute_scores(
-                closes, highs, lows, volumes
-            )
+            scores = self._compute_scores(closes, volumes)
+            if scores is None or has_nan(adx_val):
+                if diag:
+                    diag.reject("candles_missing")
+                continue
+            bull_score, bear_score, details = scores
 
-            htf_candles = await self._fetch_candles(
-                coin, config.MOMENTUM_HTF_INTERVAL, config.MOMENTUM_HTF_CANDLE_COUNT
+            htf_candles = await self.candle_cache.get(
+                coin, config.MOMENTUM_HTF_INTERVAL, htf_count
             )
             htf_bull, htf_bear = 0, 0
-            if htf_candles and len(htf_candles) >= 10:
+            htf_state = "no data"
+            if htf_candles:
                 htf_closes = pd.Series([float(c["c"]) for c in htf_candles])
                 ema_htf_fast = ta.trend.EMAIndicator(
                     htf_closes, window=config.TREND_EMA_FAST
@@ -111,10 +138,13 @@ class MomentumStrategy(BaseStrategy):
                 ema_htf_slow = ta.trend.EMAIndicator(
                     htf_closes, window=config.TREND_EMA_SLOW
                 ).ema_indicator().iloc[-1]
-                if ema_htf_fast > ema_htf_slow:
-                    htf_bull = 15
-                elif ema_htf_fast < ema_htf_slow:
-                    htf_bear = 15
+                if not has_nan(ema_htf_fast, ema_htf_slow):
+                    if ema_htf_fast > ema_htf_slow:
+                        htf_bull, htf_state = 15, "up"
+                    elif ema_htf_fast < ema_htf_slow:
+                        htf_bear, htf_state = 15, "down"
+                    else:
+                        htf_state = "flat"
 
             total_bull = bull_score + htf_bull
             total_bear = bear_score + htf_bear
@@ -126,10 +156,11 @@ class MomentumStrategy(BaseStrategy):
                 peek_dir = "LONG" if total_bull >= total_bear else "SHORT"
                 diag.note_candidate(coin, peek, f"{peek_dir} bull={total_bull:.0f} bear={total_bear:.0f}")
 
-            if total_bull >= config.MOMENTUM_VOTE_THRESHOLD and total_bull > total_bear:
+            threshold = max(config.MOMENTUM_VOTE_THRESHOLD, config.STRATEGY_SCORE_MIN)
+            if total_bull >= threshold and total_bull > total_bear:
                 direction = "LONG"
                 score = total_bull
-            elif total_bear >= config.MOMENTUM_VOTE_THRESHOLD and total_bear > total_bull:
+            elif total_bear >= threshold and total_bear > total_bull:
                 direction = "SHORT"
                 score = total_bear
             else:
@@ -167,18 +198,21 @@ class MomentumStrategy(BaseStrategy):
                 confidence=confidence,
                 reason=(
                     f"Score {score:.0f}/100 {direction} | ADX={adx_val:.0f} | "
-                    f"{details} | 4h={'aligned' if (htf_bull if direction == 'LONG' else htf_bear) > 0 else 'neutral'}"
+                    f"{details} | 4h={htf_state}"
                 ),
+                # Wider than the trail, so it only sets the exchange backup stop.
                 stop_loss_pct=0.015,
                 take_profit_pct=0.035,
                 trailing_stop_pct=0.012,
+                bar_ts=bar_ts,
             )
 
         return best_signal
 
     def _compute_scores(
-        self, closes: pd.Series, highs: pd.Series, lows: pd.Series, volumes: pd.Series
-    ) -> tuple:
+        self, closes: pd.Series, volumes: pd.Series
+    ) -> Optional[tuple]:
+        """(bull, bear, details), or None if any indicator lacks data."""
         bull = 0.0
         bear = 0.0
         parts: List[str] = []
@@ -203,7 +237,7 @@ class MomentumStrategy(BaseStrategy):
         )
         hist = macd.macd_diff()
         hist_val = hist.iloc[-1]
-        hist_prev = hist.iloc[-2] if len(hist) >= 2 else 0
+        hist_prev = hist.iloc[-2]
         hist_slope_up = hist_val > hist_prev
         hist_slope_down = hist_val < hist_prev
 
@@ -229,7 +263,7 @@ class MomentumStrategy(BaseStrategy):
         if ema_fast > ema_slow:
             bull += 15
             parts.append("EMA↑")
-        else:
+        elif ema_fast < ema_slow:
             bear += 15
             parts.append("EMA↓")
 
@@ -239,6 +273,8 @@ class MomentumStrategy(BaseStrategy):
             window_dev=config.MOMENTUM_BB_STD,
         )
         pct_b = bb.bollinger_pband().iloc[-1]
+        if has_nan(rsi, hist_val, hist_prev, ema_fast, ema_slow, pct_b):
+            return None
         if pct_b > 0.6:
             bull += 15
             parts.append(f"%B={pct_b:.2f}↑")
@@ -248,8 +284,9 @@ class MomentumStrategy(BaseStrategy):
         else:
             parts.append(f"%B={pct_b:.2f}")
 
-        if len(closes) >= 12 and len(volumes) >= 20:
-            ret_12h = (closes.iloc[-1] - closes.iloc[-12]) / closes.iloc[-12]
+        if len(closes) >= 20:
+            # 12 bars back from the last one is index -13.
+            ret_12h = (closes.iloc[-1] - closes.iloc[-13]) / closes.iloc[-13]
             avg_vol = volumes.iloc[-20:].mean()
             cur_vol = volumes.iloc[-1]
             vol_ratio = cur_vol / avg_vol if avg_vol > 0 else 1.0
@@ -265,39 +302,3 @@ class MomentumStrategy(BaseStrategy):
                 parts.append(f"VMom={weighted_mom:+.3f}")
 
         return bull, bear, " ".join(parts)
-
-    async def _fetch_candles(self, coin: str, interval: str, count: int) -> list:
-        if self.candle_cache:
-            return await self.candle_cache.get(coin, interval, count)
-        try:
-            end_time = int(time.time() * 1000)
-            unit = interval[-1]
-            value = int(interval[:-1])
-            mult = {"m": 60_000, "h": 3_600_000, "d": 86_400_000}.get(unit, 3_600_000)
-            start_time = end_time - (count * value * mult)
-            candles = await asyncio.to_thread(
-                self.info.candles_snapshot, coin, interval, start_time, end_time
-            )
-            return candles or []
-        except Exception as e:
-            logger.debug(f"Failed to fetch {interval} candles for {coin}: {e}")
-            return []
-
-    def get_config_schema(self) -> Dict:
-        return {
-            "score_threshold": {
-                "type": "int",
-                "default": config.MOMENTUM_VOTE_THRESHOLD,
-                "description": "Min weighted score to trigger (out of 100)",
-            },
-            "adx_gate": {
-                "type": "int",
-                "default": config.MOMENTUM_ADX_GATE,
-                "description": "Min ADX to allow signals",
-            },
-            "rsi_period": {
-                "type": "int",
-                "default": config.MOMENTUM_RSI_PERIOD,
-                "description": "RSI lookback period",
-            },
-        }

@@ -1,9 +1,8 @@
 """
-Liquidation Cascade v2 — uses HypeDexer aggregated liquidation data.
+Liquidation Cascade v2 — trades ongoing market-wide liquidation cascades.
 
-This replaces the original cascade strategy that scanned only 28 whale
-wallets. v2 sees the full liquidation firehose across all Hyperliquid
-users via HypeDexer, making the cascade signal actually tradable.
+PARKED: not registered in app.py until a LiquidationSource exists (see
+core/liquidation_aggregator.py). The logic is kept and tested.
 
 Core thesis:
   Mass liquidations are self-reinforcing market events. When longs are
@@ -14,29 +13,30 @@ Core thesis:
 
 Entry gate (ALL must pass):
   1. Dominant-side liquidation USD >= coin-specific threshold (e.g. $5M BTC)
-  2. Imbalance ratio (dominant / subdominant) >= 3.0x
-  3. Acceleration (recent 15min vs hourly avg) >= 1.3x
+  2. Imbalance ratio (dominant / subdominant) >= CASCADE_V2_IMBALANCE_RATIO
+  3. Acceleration (last 15min vs average 15min) >=
+     CASCADE_V2_ACCELERATION_THRESHOLD
      -> confirms cascade is ongoing, not fading
 
 Direction:
   dominant_side="Long"  (longs being liquidated)  -> enter SHORT
   dominant_side="Short" (shorts being squeezed)   -> enter LONG
 
-Exit: trailing stop or time-based cap (cascades burn out in 1-3 hours).
+Exit: trailing stop or CASCADE_V2_MAX_HOLD_SECONDS (cascades burn out in 1-3h).
 
-Data source: HypeDexer /liquidations/recent (polled via LiquidationAggregator).
+Data source: any LiquidationSource, polled via LiquidationAggregator.
 No direct API calls in this strategy — it reads from state.liquidation_stats.
 """
 
 import logging
 import time
-from typing import Dict, Optional
+from typing import Optional
 
 from hyperliquid.info import Info
 
 from hyperagent import config
 from hyperagent.core.liquidation_aggregator import CoinLiquidationStats
-from hyperagent.core.state import AgentState, Signal
+from hyperagent.core.state import ActivePosition, AgentState, Signal
 from hyperagent.strategies.base import BaseStrategy
 
 logger = logging.getLogger(__name__)
@@ -64,30 +64,30 @@ class LiquidationCascadeV2Strategy(BaseStrategy):
     @property
     def description(self) -> str:
         return (
-            "Trades ongoing liquidation cascades using full HypeDexer "
-            "liquidation firehose. Enters in cascade direction (SHORT on "
+            "Trades ongoing liquidation cascades using market-wide "
+            "liquidation data. Enters in cascade direction (SHORT on "
             "mass long-liquidations, LONG on mass short-squeezes). Gates: "
-            "threshold $ + 3x imbalance + 1.3x acceleration."
+            "threshold $ + imbalance + acceleration."
         )
 
     async def generate_signal(self, state: AgentState) -> Optional[Signal]:
         diag = self.tick
 
-        # Data-staleness guard — if we haven't updated in 2 minutes, skip
-        if state.liquidation_stats_updated and \
-                time.time() - state.liquidation_stats_updated > 120:
-            if diag:
-                diag.blocker = "liquidation stats stale (>2m old)"
-            return None
-
         if not state.liquidation_stats:
             if diag:
-                diag.blocker = "no liquidation data yet (HypeDexer key missing?)"
+                diag.blocker = "no liquidation data (no source configured)"
+            return None
+
+        # Data-staleness guard — if we haven't updated in 2 minutes, skip
+        if time.time() - state.liquidation_stats_updated > 120:
+            if diag:
+                diag.blocker = "liquidation stats stale (>2m old)"
             return None
 
         # Find the strongest cascade signal across all monitored coins
         best_signal: Optional[Signal] = None
         best_score: float = 0
+        unavailable = self.unavailable_coins(state)
 
         for coin, stats in state.liquidation_stats.items():
             if not isinstance(stats, CoinLiquidationStats):
@@ -98,6 +98,11 @@ class LiquidationCascadeV2Strategy(BaseStrategy):
                 continue
             if diag:
                 diag.coins_evaluated += 1
+
+            if coin in unavailable:
+                if diag:
+                    diag.reject("unavailable")
+                continue
 
             signal = self._evaluate_coin(stats, state, diag)
             if signal and signal.score > best_score:
@@ -125,7 +130,7 @@ class LiquidationCascadeV2Strategy(BaseStrategy):
         threshold = stats.threshold_usd()
         if diag:
             diag.note_candidate(
-                stats.coin, (dominant_usd / threshold) * 30 if threshold > 0 else 0,
+                stats.coin, min(100, dominant_usd / threshold * 30) if threshold > 0 else 0,
                 f"${dominant_usd/1e6:.1f}M dom / ${threshold/1e6:.1f}M thresh"
             )
         if dominant_usd < threshold:
@@ -157,6 +162,10 @@ class LiquidationCascadeV2Strategy(BaseStrategy):
         accel_score = min(30, (stats.acceleration / 1.3) * 15)  # 2.6x accel = 30pts
 
         score = threshold_score + imbalance_score + accel_score
+        if score < config.STRATEGY_SCORE_MIN:
+            if diag:
+                diag.reject("score_below_min")
+            return None
         confidence = "HIGH" if score >= 75 else "MEDIUM"
 
         reason = (
@@ -180,36 +189,10 @@ class LiquidationCascadeV2Strategy(BaseStrategy):
             trailing_stop_pct=0.018,   # 1.8% trail (tighter to lock in cascade gains)
         )
 
-    def get_config_schema(self) -> Dict:
-        return {
-            "window_minutes": {
-                "type": "int",
-                "default": config.CASCADE_V2_WINDOW_MINUTES,
-                "description": "Rolling window for liquidation aggregation",
-            },
-            "btc_threshold": {
-                "type": "float",
-                "default": config.CASCADE_V2_THRESHOLD_BTC_USD,
-                "description": "USD liquidation threshold to trigger BTC cascade",
-            },
-            "eth_threshold": {
-                "type": "float",
-                "default": config.CASCADE_V2_THRESHOLD_ETH_USD,
-                "description": "USD liquidation threshold to trigger ETH cascade",
-            },
-            "default_threshold": {
-                "type": "float",
-                "default": config.CASCADE_V2_THRESHOLD_DEFAULT_USD,
-                "description": "USD threshold for other assets (DOGE, SOL, etc.)",
-            },
-            "imbalance_ratio": {
-                "type": "float",
-                "default": config.CASCADE_V2_IMBALANCE_RATIO,
-                "description": "Dominant side must exceed subdominant by this factor",
-            },
-            "acceleration_threshold": {
-                "type": "float",
-                "default": config.CASCADE_V2_ACCELERATION_THRESHOLD,
-                "description": "Last 15min vs hourly avg ratio (cascade still active)",
-            },
-        }
+    async def should_exit(
+        self, position: ActivePosition, state: AgentState
+    ) -> Optional[str]:
+        held = time.time() - position.entry_time
+        if held >= config.CASCADE_V2_MAX_HOLD_SECONDS:
+            return f"max hold reached ({held / 3600:.1f}h)"
+        return None

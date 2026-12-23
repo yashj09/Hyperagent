@@ -33,58 +33,63 @@ class PairingResult:
 def verify_agent_pairing(
     agent_private_key: str, main_address: str, testnet: bool = True
 ) -> PairingResult:
-    """Confirm the agent key is approved to sign for the main address.
+    """Confirm the key is an agent wallet approved to sign for main_address.
 
-    Strategy: derive the agent's address from the key, then query
-    user_state for the main address. If the main address doesn't exist on
-    the selected network, that's a clear error. We can't non-destructively
-    verify the approveAgent link without placing an order — but we can
-    catch the most common user mistakes (wrong network, typo'd address,
-    agent never approved) by round-tripping through the SDK's signing path
-    and catching the error.
+    Hyperliquid's public userRole request answers this directly: for an
+    approved agent it returns the account the agent belongs to.
     """
     try:
         from eth_account import Account
-        from hyperliquid.info import Info
+        from hyperliquid.api import API
         from hyperliquid.utils import constants as hl_constants
     except ImportError as exc:
         return PairingResult(False, f"Missing dependency: {exc}")
 
     try:
-        Account.from_key(agent_private_key)
-    except Exception as exc:
-        return PairingResult(False, f"Invalid private key format: {exc}")
+        agent_address = Account.from_key(agent_private_key).address
+    except Exception:
+        # Not echoing the exception: it can quote parts of the key.
+        return PairingResult(False, "Invalid private key.")
 
+    if agent_address.lower() == main_address.lower():
+        return PairingResult(
+            False,
+            "This is the private key of your main wallet itself, which can "
+            "withdraw funds. Generate an agent wallet and paste its key instead.",
+        )
+
+    network = "testnet" if testnet else "mainnet"
     url = (
         hl_constants.TESTNET_API_URL if testnet
         else hl_constants.MAINNET_API_URL
     )
-
     try:
-        info = Info(url, skip_ws=True)
+        reply = API(url, timeout=15).post(
+            "/info", {"type": "userRole", "user": agent_address}
+        )
+        role = reply["role"]
+        owner = reply["data"]["user"] if role == "agent" else ""
     except Exception as exc:
         return PairingResult(
-            False,
-            f"Could not reach Hyperliquid {('testnet' if testnet else 'mainnet')}: {exc}",
+            False, f"Could not check the agent on Hyperliquid {network}: {exc}"
         )
 
-    try:
-        state = info.user_state(main_address)
-    except Exception as exc:
+    if role == "missing":
         return PairingResult(
             False,
-            f"Could not fetch account state for {main_address}: {exc}",
+            f"Agent {agent_address} is not approved on {network} "
+            "(or its approval expired). Approve it, then try again.",
         )
-
-    # user_state returns a dict even for never-seen addresses; what differs
-    # is whether marginSummary has any real numbers. A brand-new wallet
-    # with zero testnet USDC will still produce a valid dict, so we don't
-    # over-index on content — we just confirm the query succeeded. The
-    # real proof-of-approval happens on first trade; we surface that error
-    # at runtime with a clear banner.
-    if not isinstance(state, dict):
+    if role != "agent":
         return PairingResult(
-            False, "Hyperliquid returned unexpected data; try again."
+            False,
+            f"This key belongs to a regular account ({agent_address}), not to "
+            "an agent wallet. Paste the key shown when you generated the agent.",
         )
-
+    if owner.lower() != main_address.lower():
+        return PairingResult(
+            False,
+            f"This agent is approved for a different account ({owner}), "
+            f"not for {main_address}.",
+        )
     return PairingResult(True)

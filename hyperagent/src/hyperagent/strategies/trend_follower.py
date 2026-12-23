@@ -3,24 +3,24 @@ ADX Trend Follower strategy — CTA-style trend following.
 
 Uses ADX(14) on 4h candles to confirm trend existence, +DI/-DI for
 direction, EMA(21/55) for confirmation, and pullback-to-EMA for entry
-timing. ATR-based dynamic stops.
+timing. ATR-based dynamic stops. Uses closed candles only.
+Exits when ADX falls below TREND_ADX_EXIT.
 
 Research basis: CTA funds compounded 14.52% annually (1980-2010).
 Trend following Sharpe: 0.3-0.7, spikes during crises.
 """
 
-import asyncio
 import logging
-import time
-from typing import Optional, Dict, List
+from typing import Optional
 
 import pandas as pd
 import ta
 from hyperliquid.info import Info
 
 from hyperagent import config
-from hyperagent.core.state import AgentState, Signal
-from hyperagent.strategies.base import BaseStrategy
+from hyperagent.core.candle_cache import CandleCache
+from hyperagent.core.state import ActivePosition, AgentState, Signal
+from hyperagent.strategies.base import BaseStrategy, has_nan
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ class TrendFollowerStrategy(BaseStrategy):
 
     def __init__(self, mainnet_info: Info, candle_cache=None):
         self.info = mainnet_info
-        self.candle_cache = candle_cache
+        self.candle_cache = candle_cache or CandleCache(mainnet_info)
 
     @property
     def name(self) -> str:
@@ -47,6 +47,7 @@ class TrendFollowerStrategy(BaseStrategy):
         best_signal: Optional[Signal] = None
         best_score: float = 0
         diag = self.tick  # Set by worker via begin_tick; may be None in tests.
+        unavailable = self.unavailable_coins(state)
 
         for coin in config.MONITORED_ASSETS:
             price = state.prices.get(coin)
@@ -57,20 +58,34 @@ class TrendFollowerStrategy(BaseStrategy):
             if diag:
                 diag.coins_evaluated += 1
 
+            if coin in unavailable:
+                if diag:
+                    diag.reject("unavailable")
+                continue
+
             # Regime gate: trend following requires a trend. Skip ranging/squeeze
             # markets where whipsaws dominate.
-            regime = state.regime.get(coin)
+            regime = state.regime.get(coin, "unknown")
+            if regime == "unknown":
+                if diag:
+                    diag.reject("regime_unknown")
+                continue
             if regime in ("ranging", "squeeze"):
                 if diag:
                     diag.reject("regime_not_trending")
                 continue
 
             candles = await self._fetch_candles(coin)
-            if not candles or len(candles) < 60:
+            if len(candles) < max(60, 2 * config.TREND_ADX_PERIOD):
                 if diag:
                     diag.reject("candles_missing")
                 continue
-            await asyncio.sleep(0.1)  # Stagger between coins
+
+            bar_ts = candles[-1]["t"]
+            if self.traded_on_bar(state, coin, bar_ts):
+                if diag:
+                    diag.reject("already_traded_bar")
+                continue
 
             close = pd.Series([float(c["c"]) for c in candles])
             high = pd.Series([float(c["h"]) for c in candles])
@@ -102,6 +117,11 @@ class TrendFollowerStrategy(BaseStrategy):
 
             atr_ind = ta.volatility.AverageTrueRange(high, low, close, window=14)
             atr_val = atr_ind.average_true_range().iloc[-1]
+
+            if has_nan(adx_val, plus_di, minus_di, ema_fast_val, ema_slow_val, atr_val):
+                if diag:
+                    diag.reject("candles_missing")
+                continue
 
             if atr_val <= 0:
                 if diag:
@@ -179,57 +199,38 @@ class TrendFollowerStrategy(BaseStrategy):
                 confidence=confidence,
                 reason=(
                     f"ADX={adx_val:.1f} +DI={plus_di:.1f} -DI={minus_di:.1f} | "
-                    f"EMA21={'>' if ema_fast_val > ema_slow_val else '<'}EMA55 | "
+                    f"EMA{config.TREND_EMA_FAST}{'>' if ema_fast_val > ema_slow_val else '<'}EMA{config.TREND_EMA_SLOW} | "
                     f"Pullback {pullback_dist/atr_val:.1f}x ATR"
                 ),
                 stop_loss_pct=stop_pct,
                 take_profit_pct=tp_pct,
                 trailing_stop_pct=trail_pct,
+                bar_ts=bar_ts,
             )
 
         return best_signal
 
-    async def _fetch_candles(self, coin: str) -> list:
-        if self.candle_cache:
-            return await self.candle_cache.get(
-                coin, config.TREND_CANDLE_INTERVAL, config.TREND_CANDLE_COUNT
-            )
-        try:
-            end_time = int(time.time() * 1000)
-            interval_ms = 4 * 60 * 60 * 1000
-            start_time = end_time - (config.TREND_CANDLE_COUNT * interval_ms)
-            candles = await asyncio.to_thread(
-                self.info.candles_snapshot,
-                coin,
-                config.TREND_CANDLE_INTERVAL,
-                start_time,
-                end_time,
-            )
-            return candles or []
-        except Exception as e:
-            logger.debug(f"Failed to fetch 4h candles for {coin}: {e}")
-            return []
+    async def should_exit(
+        self, position: ActivePosition, state: AgentState
+    ) -> Optional[str]:
+        candles = await self._fetch_candles(position.coin)
+        if len(candles) < max(60, 2 * config.TREND_ADX_PERIOD):
+            return None
+        adx_val = ta.trend.ADXIndicator(
+            pd.Series([float(c["h"]) for c in candles]),
+            pd.Series([float(c["l"]) for c in candles]),
+            pd.Series([float(c["c"]) for c in candles]),
+            window=config.TREND_ADX_PERIOD,
+        ).adx().iloc[-1]
+        if adx_val < config.TREND_ADX_EXIT:
+            return f"trend faded: ADX={adx_val:.1f} < {config.TREND_ADX_EXIT}"
+        return None
 
-    def get_config_schema(self) -> Dict:
-        return {
-            "adx_threshold": {
-                "type": "int",
-                "default": config.TREND_ADX_THRESHOLD,
-                "description": "Min ADX to confirm trend",
-            },
-            "ema_fast": {
-                "type": "int",
-                "default": config.TREND_EMA_FAST,
-                "description": "Fast EMA period",
-            },
-            "ema_slow": {
-                "type": "int",
-                "default": config.TREND_EMA_SLOW,
-                "description": "Slow EMA period",
-            },
-            "stop_atr_mult": {
-                "type": "float",
-                "default": config.TREND_STOP_ATR_MULT,
-                "description": "Stop loss as multiple of ATR",
-            },
-        }
+    async def _fetch_candles(self, coin: str) -> list:
+        # EMA/ADX need about 3x their period before the arbitrary starting
+        # value stops mattering.
+        count = max(
+            config.TREND_CANDLE_COUNT,
+            3 * max(config.TREND_EMA_SLOW, config.TREND_ADX_PERIOD),
+        )
+        return await self.candle_cache.get(coin, config.TREND_CANDLE_INTERVAL, count)

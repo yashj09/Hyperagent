@@ -12,6 +12,7 @@ from textual.widgets import Static, DataTable
 from rich.text import Text
 
 from hyperagent.core.state import AgentState
+from hyperagent.tui.render import fmt_pnl, fmt_price, sync_rows
 
 
 class TradeJournalScreen(Container):
@@ -19,8 +20,6 @@ class TradeJournalScreen(Container):
     def __init__(self, state: AgentState, **kwargs):
         super().__init__(id="journal-container", **kwargs)
         self.state = state
-        self._last_open_count = 0
-        self._last_closed_count = 0
 
     def compose(self):
         yield Static("TRADE JOURNAL", id="journal-header")
@@ -31,102 +30,63 @@ class TradeJournalScreen(Container):
         table = self.query_one("#journal-table", DataTable)
         table.add_columns(
             "Status", "Time", "Strategy", "Asset", "Side",
-            "Entry", "Exit/Current", "PnL", "AI Reasoning",
+            "Entry", "Exit/Current", "PnL", "Reason",
         )
 
     def refresh_journal(self, state: AgentState):
         self.state = state
-
-        open_count = len(state.positions)
-        closed_count = len(state.trade_history)
-
-        if open_count != self._last_open_count or closed_count != self._last_closed_count:
-            self._rebuild_table()
-            self._last_open_count = open_count
-            self._last_closed_count = closed_count
-
+        rows = [self._open_row(p) for p in list(state.positions)]
+        rows += [self._closed_row(t) for t in reversed(list(state.trade_history))]
+        sync_rows(self.query_one("#journal-table", DataTable), rows)
         self._update_summary()
 
-    def _rebuild_table(self):
-        table = self.query_one("#journal-table", DataTable)
-        table.clear()
+    @staticmethod
+    def _time(timestamp: float) -> str:
+        # Dated: history survives restarts, so it spans several days.
+        return _time.strftime("%m-%d %H:%M:%S", _time.localtime(timestamp))
 
-        for pos in self.state.positions:
-            time_str = _time.strftime("%H:%M:%S", _time.localtime(pos.entry_time))
+    @staticmethod
+    def _shorten(text: str) -> str:
+        return text[:47] + "..." if len(text) > 50 else text
 
-            if pos.entry_price >= 10_000:
-                entry_str = f"${pos.entry_price:,.0f}"
-                current_str = f"${pos.current_price:,.0f}"
-            elif pos.entry_price >= 100:
-                entry_str = f"${pos.entry_price:,.2f}"
-                current_str = f"${pos.current_price:,.2f}"
-            else:
-                entry_str = f"${pos.entry_price:,.4f}"
-                current_str = f"${pos.current_price:,.4f}"
+    def _open_row(self, pos) -> tuple:
+        return (
+            "OPEN",
+            self._time(pos.entry_time),
+            pos.signal.strategy if pos.signal else "?",
+            pos.coin,
+            pos.side.upper(),
+            fmt_price(pos.entry_price),
+            fmt_price(pos.current_price),
+            fmt_pnl(pos.unrealized_pnl),
+            self._shorten(pos.signal.reason if pos.signal else "") or "-",
+        )
 
-            pnl = pos.unrealized_pnl
-            pnl_str = f"+${pnl:.2f}" if pnl >= 0 else f"-${abs(pnl):.2f}"
-
-            reasoning = ""
-            if pos.signal and pos.signal.ai_reasoning:
-                reasoning = pos.signal.ai_reasoning[:40] + "..." if len(pos.signal.ai_reasoning) > 40 else pos.signal.ai_reasoning
-            elif pos.signal:
-                reasoning = pos.signal.reason[:40] + "..." if len(pos.signal.reason) > 40 else pos.signal.reason
-
-            table.add_row(
-                "OPEN",
-                time_str,
-                pos.signal.strategy if pos.signal else "?",
-                pos.coin,
-                pos.side.upper(),
-                entry_str,
-                current_str,
-                pnl_str,
-                reasoning or "-",
-            )
-
-        for trade in reversed(self.state.trade_history):
-            time_str = _time.strftime("%H:%M:%S", _time.localtime(trade.exit_time))
-
-            if trade.entry_price >= 10_000:
-                entry_str = f"${trade.entry_price:,.0f}"
-                exit_str = f"${trade.exit_price:,.0f}"
-            elif trade.entry_price >= 100:
-                entry_str = f"${trade.entry_price:,.2f}"
-                exit_str = f"${trade.exit_price:,.2f}"
-            else:
-                entry_str = f"${trade.entry_price:,.4f}"
-                exit_str = f"${trade.exit_price:,.4f}"
-
-            pnl_str = f"+${trade.pnl:.2f}" if trade.pnl >= 0 else f"-${abs(trade.pnl):.2f}"
-
-            reasoning = trade.ai_reasoning or trade.signal.reason if trade.signal else "-"
-            if len(reasoning) > 40:
-                reasoning = reasoning[:37] + "..."
-
-            table.add_row(
-                "CLOSED",
-                time_str,
-                trade.strategy,
-                trade.coin,
-                trade.side.upper(),
-                entry_str,
-                exit_str,
-                pnl_str,
-                reasoning or "-",
-            )
+    def _closed_row(self, trade) -> tuple:
+        why = [trade.exit_reason, trade.signal.reason if trade.signal else ""]
+        return (
+            "CLOSED",
+            self._time(trade.exit_time),
+            trade.strategy,
+            trade.coin,
+            trade.side.upper(),
+            fmt_price(trade.entry_price),
+            fmt_price(trade.exit_price),
+            fmt_pnl(trade.pnl),
+            self._shorten(" ← ".join(w for w in why if w)) or "-",
+        )
 
     def _update_summary(self):
         summary = self.query_one("#journal-summary", Static)
         output = Text()
 
-        open_count = len(self.state.positions)
+        positions = list(self.state.positions)
+        open_count = len(positions)
         closed_count = self.state.total_trades
         wins = self.state.winning_trades
         win_rate = self.state.win_rate
-        total_pnl = self.state.daily_pnl
-
-        unrealized = sum(p.unrealized_pnl for p in self.state.positions)
+        realized = sum(t.pnl for t in list(self.state.trade_history))
+        unrealized = sum(p.unrealized_pnl for p in positions)
 
         # Empty journal: "0% / $0" reads as "bot lost every trade" at a
         # glance, which is the worst possible first impression. Replace
@@ -159,15 +119,14 @@ class TradeJournalScreen(Container):
                 f"{win_rate:.0f}%",
                 style="bold #3fb950" if win_rate >= 50 else "bold #f85149"
             )
-        output.append("  |  Realized: ", style="dim")
-        output.append(
-            f"${total_pnl:+.2f}",
-            style="bold #3fb950" if total_pnl >= 0 else "bold #f85149"
-        )
-        output.append("  |  Unrealized: ", style="dim")
-        output.append(
-            f"${unrealized:+.2f}",
-            style="bold #3fb950" if unrealized >= 0 else "bold #f85149"
-        )
+        for label, pnl in (
+            ("Realized", realized),
+            ("Today (UTC)", self.state.daily_pnl),
+            ("Unrealized", unrealized),
+        ):
+            output.append(f"  |  {label}: ", style="dim")
+            output.append(
+                fmt_pnl(pnl), style="bold #3fb950" if pnl >= 0 else "bold #f85149"
+            )
 
         summary.update(output)

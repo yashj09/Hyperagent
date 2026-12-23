@@ -2,29 +2,29 @@
 Funding Rate Carry strategy — research-calibrated funding rate arbitrage.
 
 Trades against overcrowded positions to collect funding payments, but only
-when funding is genuinely extreme (>0.03% per interval, ~33% APR) and
-confirmed by persistence + settlement timing.
+when |funding| >= FUNDING_THRESHOLD. Hyperliquid pays funding HOURLY, so
+APR = rate * 24 * 365 (0.00008/h is ~70% APR).
 
-Key fixes from research:
-  - Threshold raised 6x (0.00005 → 0.0003) based on real arb repo configs
-  - Settlement window: enter within 30 min of hourly HL settlement
-  - Trend filter: skip when strong trend sustains extreme funding
-  - Funding persistence: require 2+ consecutive elevated periods
-  - Larger position ($200) so funding income is meaningful
+  - Settlement window: enter within FUNDING_SETTLEMENT_WINDOW seconds before
+    the next hourly payment
+  - Trend filter: skip when a strong trend sustains extreme funding, or when
+    the trend cannot be determined
+  - Exit: funding drops below FUNDING_NORMALIZATION_EXIT or changes sign
+  - Rates older than FUNDING_MAX_AGE_SEC trigger neither entries nor exits
 """
 
-import asyncio
 import logging
 import time
-from typing import Optional, Dict
+from typing import Dict, Optional
 
 import pandas as pd
 import ta
 from hyperliquid.info import Info
 
 from hyperagent import config
-from hyperagent.core.state import AgentState, Signal
-from hyperagent.strategies.base import BaseStrategy
+from hyperagent.core.candle_cache import CandleCache
+from hyperagent.core.state import ActivePosition, AgentState, Signal
+from hyperagent.strategies.base import BaseStrategy, has_nan
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,7 @@ class FundingSniperStrategy(BaseStrategy):
 
     def __init__(self, mainnet_info: Info, candle_cache=None):
         self.info = mainnet_info
-        self.candle_cache = candle_cache
+        self.candle_cache = candle_cache or CandleCache(mainnet_info)
 
     @property
     def name(self) -> str:
@@ -43,14 +43,15 @@ class FundingSniperStrategy(BaseStrategy):
     def description(self) -> str:
         return (
             "Collects funding payments by trading against overcrowded positions. "
-            "Research-calibrated: requires >0.03% rate, settlement timing, "
-            "trend filter, and funding persistence. $200 positions."
+            "Requires extreme hourly funding, settlement timing and a trend "
+            "filter. Exits when funding normalises or changes sign."
         )
 
     async def generate_signal(self, state: AgentState) -> Optional[Signal]:
         best_signal: Optional[Signal] = None
         best_abs_rate: float = 0
         diag = self.tick
+        unavailable = self.unavailable_coins(state)
 
         # Funding only settles hourly on Hyperliquid, so there's no point
         # running the full scan mid-hour. Surface this to the user as an
@@ -68,8 +69,14 @@ class FundingSniperStrategy(BaseStrategy):
                 )
             return None
 
+        rates = self._fresh_rates(state)
+        if rates is None:
+            if diag:
+                diag.blocker = "funding rates missing or stale"
+            return None
+
         for coin in config.MONITORED_ASSETS:
-            funding = state.funding_rates.get(coin, 0)
+            funding = rates.get(coin, 0)
             price = state.prices.get(coin, 0)
             if not price:
                 if diag:
@@ -78,8 +85,13 @@ class FundingSniperStrategy(BaseStrategy):
             if diag:
                 diag.coins_evaluated += 1
                 diag.note_candidate(
-                    coin, abs(funding) * 100000, f"funding={funding:+.4%}"
+                    coin, min(100, abs(funding) * 100000), f"funding={funding:+.4%}"
                 )
+
+            if coin in unavailable:
+                if diag:
+                    diag.reject("unavailable")
+                continue
 
             if abs(funding) < config.FUNDING_THRESHOLD:
                 if diag:
@@ -96,6 +108,10 @@ class FundingSniperStrategy(BaseStrategy):
                 direction = "LONG"
 
             trend_ok = await self._check_trend_filter(coin, direction)
+            if trend_ok is None:
+                if diag:
+                    diag.reject("candles_missing")
+                continue
             if not trend_ok:
                 if diag:
                     diag.reject("trend_against_carry")
@@ -108,7 +124,12 @@ class FundingSniperStrategy(BaseStrategy):
                 confidence = "MEDIUM"
                 score = min(75, 45 + abs_rate * 50000)
 
-            annual_pct = abs_rate * 3 * 365 * 100
+            if score < config.STRATEGY_SCORE_MIN:
+                if diag:
+                    diag.reject("score_below_min")
+                continue
+
+            annual_pct = abs_rate * 24 * 365 * 100
 
             best_abs_rate = abs_rate
             reason_side = "longs overcrowded" if funding > 0 else "shorts overcrowded"
@@ -130,71 +151,44 @@ class FundingSniperStrategy(BaseStrategy):
 
         return best_signal
 
-    async def _check_trend_filter(self, coin: str, direction: str) -> bool:
-        try:
-            if self.candle_cache:
-                candles = await self.candle_cache.get(coin, "1h", 50)
-            else:
-                end_time = int(time.time() * 1000)
-                start_time = end_time - (50 * 60 * 60 * 1000)
-                candles = await asyncio.to_thread(
-                    self.info.candles_snapshot, coin, "1h", start_time, end_time
-                )
-            if not candles or len(candles) < 21:
-                return True
+    async def should_exit(
+        self, position: ActivePosition, state: AgentState
+    ) -> Optional[str]:
+        funding = (self._fresh_rates(state) or {}).get(position.coin)
+        if funding is None:
+            return None
+        # Positive funding is paid by longs to shorts.
+        received = funding if position.side == "short" else -funding
+        if received < 0:
+            return f"funding flipped against us: {funding:+.4%}/h"
+        if received < config.FUNDING_NORMALIZATION_EXIT:
+            return (
+                f"funding normalised: {funding:+.4%}/h "
+                f"(exit below {config.FUNDING_NORMALIZATION_EXIT:.4%})"
+            )
+        return None
 
+    @staticmethod
+    def _fresh_rates(state: AgentState) -> Optional[Dict[str, float]]:
+        """Current funding rates, or None if they are too old to act on."""
+        if time.time() - state.funding_updated > config.FUNDING_MAX_AGE_SEC:
+            return None
+        return state.funding_rates
+
+    async def _check_trend_filter(self, coin: str, direction: str) -> Optional[bool]:
+        """False if a strong trend runs against `direction`, None if unknown."""
+        # Wider tolerance on the slower timeframe.
+        for interval, tolerance in (("1h", 0.015), ("4h", 0.03)):
+            candles = await self.candle_cache.get(coin, interval, 50)
+            if not candles:
+                return None
             closes = pd.Series([float(c["c"]) for c in candles])
             ema21 = ta.trend.EMAIndicator(closes, window=21).ema_indicator().iloc[-1]
-            current_price = closes.iloc[-1]
-
-            if direction == "SHORT" and current_price > ema21 * 1.015:
+            if has_nan(ema21):
+                return None
+            price = closes.iloc[-1]
+            if direction == "SHORT" and price > ema21 * (1 + tolerance):
                 return False
-            if direction == "LONG" and current_price < ema21 * 0.985:
+            if direction == "LONG" and price < ema21 * (1 - tolerance):
                 return False
-
-            # Higher-timeframe trend filter: 4h EMA21. Reject funding trades that
-            # fight strong multi-day trends. Skipped silently if cache miss — the
-            # 1h check above is already a reasonable guard.
-            try:
-                if self.candle_cache:
-                    htf_candles = await self.candle_cache.get(coin, "4h", 50)
-                else:
-                    end_time_4h = int(time.time() * 1000)
-                    start_time_4h = end_time_4h - (50 * 4 * 60 * 60 * 1000)
-                    htf_candles = await asyncio.to_thread(
-                        self.info.candles_snapshot, coin, "4h", start_time_4h, end_time_4h
-                    )
-                if htf_candles and len(htf_candles) >= 21:
-                    htf_closes = pd.Series([float(c["c"]) for c in htf_candles])
-                    ema21_4h = ta.trend.EMAIndicator(htf_closes, window=21).ema_indicator().iloc[-1]
-                    htf_price = htf_closes.iloc[-1]
-                    # Wider tolerance (3%) on the slower timeframe
-                    if direction == "SHORT" and htf_price > ema21_4h * 1.03:
-                        return False
-                    if direction == "LONG" and htf_price < ema21_4h * 0.97:
-                        return False
-            except Exception:
-                pass  # If 4h fetch fails, fall through — 1h check is still in force
-
-            return True
-        except Exception:
-            return True
-
-    def get_config_schema(self) -> Dict:
-        return {
-            "funding_threshold": {
-                "type": "float",
-                "default": config.FUNDING_THRESHOLD,
-                "description": "Min funding rate to trigger (0.03%)",
-            },
-            "high_threshold": {
-                "type": "float",
-                "default": config.FUNDING_HIGH_THRESHOLD,
-                "description": "Funding rate for HIGH confidence (0.08%)",
-            },
-            "position_size": {
-                "type": "float",
-                "default": config.FUNDING_POSITION_SIZE,
-                "description": "Position size in USD ($200)",
-            },
-        }
+        return True

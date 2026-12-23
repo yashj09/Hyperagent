@@ -26,11 +26,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Callable, Dict, List
 
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.containers import Container, Horizontal, VerticalScroll
 from textual.widgets import DataTable, Static
 from textual_plotext import PlotextPlot
 
 from hyperagent.core.state import ActivePosition, AgentState, TradeRecord
+from hyperagent.tui.render import fmt_pnl, guarded, sync_rows
 
 
 # ---------------------------------------------------------------------------
@@ -174,20 +175,12 @@ class AnalyticsScreen(Container):
 
     def refresh_data(self, state: AgentState) -> None:
         self.state = state
-        # We DO log exceptions now — previously we swallowed them silently,
-        # which made "empty analytics" impossible to diagnose. Exceptions
-        # still can't propagate out (UI refresh must not crash the app),
-        # but they go to state.log_lines so the Dashboard log shows them.
-        for name, fn in (
-            ("equity_chart", self._refresh_equity_chart),
-            ("bar_charts", self._refresh_bar_charts),
-            ("tables", self._refresh_tables),
+        for name, refresh in (
+            ("equity chart", self._refresh_equity_chart),
+            ("PnL bar charts", self._refresh_bar_charts),
+            ("attribution tables", self._refresh_tables),
         ):
-            try:
-                fn()
-            except Exception as exc:
-                # Log to state so user sees it in the Dashboard log panel.
-                self.state.add_log(f"[ANALYTICS] {name} error: {exc}")
+            guarded(state, name, refresh)
 
     # ----- Equity curve -----
 
@@ -303,8 +296,8 @@ class AnalyticsScreen(Container):
             plot.refresh()
             return
 
-        # Sort by total PnL descending so the best/worst jump out.
-        ordered = sorted(rows.values(), key=lambda r: r.total, reverse=True)
+        # plotext draws the first bar at the bottom: ascending puts the best on top.
+        ordered = sorted(rows.values(), key=lambda r: r.total)
         labels = [r.key for r in ordered]
         values = [round(r.total, 4) for r in ordered]
         net = sum(values)
@@ -320,25 +313,16 @@ class AnalyticsScreen(Container):
             plot.refresh()
             return
 
-        # Split into winners (>=0) and losers (<0) and render each group in a
-        # single bar() call. Two separate calls = plotext lets us assign
-        # distinct colors per group. Ordering is preserved because `ordered`
-        # is already sorted by total DESC, so positives stay on top.
-        pos_labels = [l for l, v in zip(labels, values) if v >= 0]
-        pos_values = [v for v in values if v >= 0]
-        neg_labels = [l for l, v in zip(labels, values) if v < 0]
-        neg_values = [v for v in values if v < 0]
-
-        if pos_values:
-            plt.bar(pos_labels, pos_values, orientation="horizontal", color="green")
-        if neg_values:
-            plt.bar(neg_labels, neg_values, orientation="horizontal", color="red")
+        # One bar() call per colour. Each call numbers its labels from 1, so both
+        # must carry every label or losers are drawn over the winners.
+        plt.bar(labels, [max(v, 0.0) for v in values], orientation="horizontal", color="green")
+        plt.bar(labels, [min(v, 0.0) for v in values], orientation="horizontal", color="red")
 
         # Headline in the title so users see net PnL at a glance without
         # summing bars in their head. Sign-prefix the amount and tint the
         # title to match.
-        net_str = f"{net:+.2f}" if abs(net) >= 0.005 else "0.00"
-        plt.title(f"{full_title}  |  Net: ${net_str}")
+        # Kept short: plotext silently drops a title wider than the plot.
+        plt.title(f"{title} | Net: {fmt_pnl(net)}")
         plot.refresh()
 
     # ----- Attribution tables -----
@@ -361,14 +345,10 @@ class AnalyticsScreen(Container):
         )
 
     def _fill_table(self, selector: str, rows: Dict[str, AttributionRow]) -> None:
-        table = self.query_one(selector, DataTable)
-        table.clear()
-        if not rows:
-            return
         # Sort by total PnL descending so winners float to the top.
         ordered = sorted(rows.values(), key=lambda r: r.total, reverse=True)
-        for row in ordered:
-            table.add_row(
+        sync_rows(self.query_one(selector, DataTable), [
+            (
                 row.key,
                 str(row.trades),
                 f"{row.win_rate:.0f}%",
@@ -377,3 +357,5 @@ class AnalyticsScreen(Container):
                 f"${row.total:+.2f}",
                 f"${row.avg_pnl:+.2f}",
             )
+            for row in ordered
+        ])

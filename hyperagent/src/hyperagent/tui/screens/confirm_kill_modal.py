@@ -1,20 +1,17 @@
 """
 Kill-switch confirmation modal.
 
-Shown when the user presses 'k' (flatten everything) or clicks an
-individual position row (close one coin). Returns True on confirm,
-False/None on cancel.
+Shown when the user presses 'k' (flatten everything). Returns True on
+confirm, False/None on cancel.
 
 Why a dedicated modal instead of a generic confirm? The kill path is
 destructive — closes real positions, incurs fees, may realise losses.
 A one-key accidental trigger on the main UI would be a disaster. The
-modal forces an explicit second gesture (y / Enter on the Confirm
-button) and states the exact scope ("Close 3 positions: BTC, ETH, SOL").
+modal forces an explicit second gesture (y, or the Confirm button) and states
+the scope ("Close ALL 3 open positions?").
 """
 
 from __future__ import annotations
-
-from typing import List, Optional
 
 from textual import on
 from textual.app import ComposeResult
@@ -33,7 +30,6 @@ class ConfirmKillModal(ModalScreen[bool]):
     BINDINGS = [
         Binding("escape", "cancel", "Cancel", show=True),
         Binding("y", "confirm", "Confirm", show=True),
-        Binding("enter", "confirm", "Confirm", show=False),
         Binding("n", "cancel", "No", show=False),
     ]
 
@@ -75,31 +71,14 @@ class ConfirmKillModal(ModalScreen[bool]):
     #kill-modal-buttons Button {
         margin-left: 1;
     }
-
-    #kill-modal-confirm {
-        background: #f85149;
-        color: #ffffff;
-        text-style: bold;
-    }
     """
 
     def __init__(
         self,
-        coins: Optional[List[str]] = None,
         position_count: int = 0,
         **kwargs,
     ):
-        """
-        coins:
-          None        -> close ALL positions (shows "Close N positions")
-          [c1, c2]    -> close only those specific coins (shows them by name)
-        position_count:
-          Informational — number of positions that will actually close. For
-          'close all', this is len(state.positions). For per-coin, it may
-          include pair siblings that will be dragged along.
-        """
         super().__init__(**kwargs)
-        self.coins = coins
         self.position_count = position_count
 
     def compose(self) -> ComposeResult:
@@ -112,24 +91,18 @@ class ConfirmKillModal(ModalScreen[bool]):
                 id="kill-modal-warning",
             )
             with Horizontal(id="kill-modal-buttons"):
-                yield Button("Cancel [n]", id="kill-modal-cancel", variant="default")
-                yield Button("Confirm [y]", id="kill-modal-confirm")
+                yield Button("Cancel (n)", id="kill-modal-cancel", variant="default")
+                yield Button("Confirm (y)", id="kill-modal-confirm")
 
     def _scope_text(self) -> str:
-        if self.coins is None:
-            n = self.position_count
-            if n == 0:
-                return "No open positions to close."
-            return f"Close ALL {n} open position{'s' if n != 1 else ''}?"
-        if not self.coins:
-            return "No coins selected."
-        coin_list = ", ".join(self.coins)
-        return f"Close position{'s' if len(self.coins) != 1 else ''} in: {coin_list}?"
+        n = self.position_count
+        if n == 0:
+            return "No open positions to close."
+        return f"Close ALL {n} open position{'s' if n != 1 else ''}?"
 
     def on_mount(self) -> None:
-        # Focus the Cancel button by default so a reflexive Enter DOES NOT
-        # confirm — safer default. User has to explicitly press 'y' or
-        # click Confirm.
+        # Focus Cancel so a reflexive Enter does not confirm. Enter must stay
+        # unbound on the screen too: it would fire whenever focus is lost.
         self.query_one("#kill-modal-cancel", Button).focus()
 
     @on(Button.Pressed, "#kill-modal-confirm")

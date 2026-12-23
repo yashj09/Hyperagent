@@ -5,8 +5,7 @@ Layout (using Textual containers, no CSS grid):
   Row 0: StatusBar (strategy / status / account / daily PnL)
   Row 1: StrategyTickPanel (last tick timing + gate summary)
   Row 2: MarketTicker (full width)
-  Row 3: Liquidation Stats (left) | AI Panel (right)
-  Row 4: Positions (left) | Log (right)
+  Row 3: Positions (left) | Log (right)
 """
 
 import time
@@ -17,8 +16,8 @@ from rich.text import Text
 
 from hyperagent import config
 from hyperagent.core.state import AgentState
+from hyperagent.tui.render import guarded
 from hyperagent.tui.widgets.market_ticker import MarketTicker
-from hyperagent.tui.widgets.liquidation_stats import LiquidationStatsPanel
 from hyperagent.tui.widgets.positions_panel import PositionsPanel
 
 
@@ -31,7 +30,6 @@ _STRATEGY_LABELS = {
     "funding_carry": "Funding Carry",
     "volatility_breakout": "Volatility Breakout",
     "pairs_reversion": "Pairs Reversion",
-    "liquidation_cascade_v2": "Liquidation Cascade",
 }
 
 
@@ -86,15 +84,6 @@ class StatusBar(Static):
             )
         else:
             output.append("$0.00", style="dim")
-        output.append("  •  ", style="dim")
-
-        output.append("AI: ", style="dim")
-        if state.ai_enabled and config.AWS_ACCESS_KEY_ID:
-            output.append("ON", style="bold #a371f7")
-        elif state.ai_enabled:
-            output.append("OFF (no creds)", style="#d29922")
-        else:
-            output.append("OFF", style="dim")
 
         self.update(output)
 
@@ -175,15 +164,15 @@ class StrategyTickPanel(Static):
             output.append(f"WAITING: {tick.blocker}", style="bold #d29922")
         else:
             # Compact no-signal readout. Show "closest miss" when available
-            # so users see progress instead of a blank "no signal".
+            # so users see progress instead of a blank "no signal". Its score
+            # only ranks candidates: the scale differs per strategy.
+            output.append("no signal", style="dim")
             if tick.top_candidate_coin:
                 output.append(
-                    f"no signal (top: {tick.top_candidate_coin} "
-                    f"{tick.top_candidate_score:.0f})",
+                    f", closest: {tick.top_candidate_coin} "
+                    f"{tick.top_candidate_detail}",
                     style="dim",
                 )
-            else:
-                output.append("no signal", style="dim")
             # Show up to 3 most-common gate rejections — full list is in
             # the log. Keeping this panel to one line.
             if tick.gate_rejections:
@@ -197,12 +186,6 @@ class StrategyTickPanel(Static):
                 )
                 output.append("]", style="dim")
 
-        # AI timing suffix — only when a Bedrock call actually happened
-        # this tick (i.e. a signal met the reasoning threshold).
-        if tick.ai_latency_ms:
-            ai_color = "#d29922" if tick.ai_latency_ms > 3000 else "#a371f7"
-            output.append(f"  AI+{tick.ai_latency_ms}ms", style=ai_color)
-
         # Inline coaching line — shown when the strategy has been silent
         # long enough for the worker to populate state.active_suggestions.
         # Dashboard-tab users never visit Strategy until they know they
@@ -215,14 +198,14 @@ class StrategyTickPanel(Static):
         if top_suggestion is not None:
             output.append("\n", style="dim")
             output.append("↳ ", style="#d29922")
-            output.append("Tune: ", style="bold #d29922")
+            output.append("Looser gate: ", style="bold #d29922")
             output.append(top_suggestion.label, style="bold white")
             output.append(f"  {top_suggestion.current_display}", style="dim")
-            output.append(" → try ", style="dim")
-            output.append(top_suggestion.suggested_display, style="bold #3fb950")
-            output.append("   Press ", style="dim")
-            output.append("s", style="bold #58a6ff")
-            output.append(" for Strategy tab to edit", style="dim")
+            output.append(
+                f" → {top_suggestion.suggested_display}"
+                "  more, lower-quality signals; not validated  (s: details)",
+                style="dim",
+            )
         elif state.active_alternatives:
             # No tunable suggestion (e.g. all info rows) but we DO have an
             # alt-strategy hint — show that instead so the line isn't wasted.
@@ -233,73 +216,22 @@ class StrategyTickPanel(Static):
         self.update(output)
 
 
-class AIPanel(Static):
-
-    def __init__(self, **kwargs):
-        super().__init__("", id="ai-panel", **kwargs)
-
-    def update_ai(self, state: AgentState):
-        output = Text()
-        output.append("AI ASSISTANT\n", style="bold cyan")
-        output.append("-" * 40 + "\n", style="dim")
-
-        if not state.ai_enabled:
-            output.append("  AI is OFF. Press ", style="dim")
-            output.append("'a'", style="bold yellow")
-            output.append(" to enable.\n", style="dim")
-            self.update(output)
-            return
-
-        if not config.AWS_ACCESS_KEY_ID:
-            output.append("  AI is not configured.\n", style="bold #d29922")
-            output.append("  Run ", style="dim")
-            output.append("`hyperagent setup`", style="bold yellow")
-            output.append(" to add AWS Bedrock credentials.\n", style="dim")
-            self.update(output)
-            return
-
-        output.append("  Status: ", style="dim")
-        output.append("ENABLED\n", style="bold #3fb950")
-
-        latest_reasoning = None
-        for sig in reversed(state.active_signals):
-            if sig.ai_reasoning:
-                latest_reasoning = sig.ai_reasoning
-                break
-        if not latest_reasoning:
-            for trade in reversed(state.trade_history):
-                if trade.ai_reasoning:
-                    latest_reasoning = trade.ai_reasoning
-                    break
-
-        if latest_reasoning:
-            output.append("\n  Latest Analysis:\n", style="dim")
-            words = latest_reasoning.split()
-            line = "  "
-            for word in words:
-                if len(line) + len(word) + 1 > 55:
-                    output.append(line + "\n", style="white")
-                    line = "  " + word
-                else:
-                    line += " " + word if line.strip() else "  " + word
-            if line.strip():
-                output.append(line + "\n", style="white")
-        else:
-            output.append("  No AI analysis yet.\n", style="dim italic")
-
-        self.update(output)
-
-
 class LogPanel(RichLog):
 
     def __init__(self, **kwargs):
-        super().__init__(id="log-panel", auto_scroll=True, wrap=True, max_lines=500, **kwargs)
-        self._seen_count = 0
+        super().__init__(id="log-panel", auto_scroll=True, wrap=True, min_width=0, max_lines=500, **kwargs)
+        self._seen_total = 0
+        self._wrap_width = None
 
     def update_log(self, state: AgentState):
-        lines = list(state.log_lines)
-        new_lines = lines[self._seen_count:]
-        self._seen_count = len(lines)
+        with state._lock:
+            lines = list(state.log_lines)
+            total = state.log_total
+        unseen = min(total - self._seen_total, len(lines))
+        new_lines = lines[len(lines) - unseen:]
+        self._seen_total = total
+        # A hidden tab has zero width; wrapping to that would lose the text.
+        self._wrap_width = self.scrollable_content_region.width or self._wrap_width
 
         for line in new_lines:
             styled = Text()
@@ -309,17 +241,13 @@ class LogPanel(RichLog):
                 styled.append(line, style="#d29922")
             elif "[SIGNAL]" in line or "[TRADE]" in line:
                 styled.append(line, style="#3fb950")
-            elif "[AI]" in line:
-                styled.append(line, style="#a371f7")
-            elif "[LIQ]" in line:
-                styled.append(line, style="#58a6ff")
             elif "[TICK" in line:
                 # Heartbeat lines — subtle cyan so they're visible as
                 # progress but don't dominate the log like signals/trades.
                 styled.append(line, style="#58a6ff dim")
             else:
                 styled.append(line, style="dim")
-            self.write(styled)
+            self.write(styled, width=self._wrap_width)
 
 
 class DashboardScreen(Container):
@@ -332,10 +260,6 @@ class DashboardScreen(Container):
         yield StatusBar()
         yield StrategyTickPanel()
         yield MarketTicker()
-        with Horizontal(id="dashboard-row2"):
-            with VerticalScroll(id="liquidation-stats-scroll"):
-                yield LiquidationStatsPanel()
-            yield AIPanel()
         with Horizontal(id="dashboard-row3"):
             with VerticalScroll(id="positions-scroll"):
                 yield PositionsPanel()
@@ -343,37 +267,14 @@ class DashboardScreen(Container):
 
     def refresh_data(self, state: AgentState):
         self.state = state
-        try:
-            self.query_one(StatusBar).update_status(state)
-        except Exception:
-            pass
-        try:
-            self.query_one(StrategyTickPanel).update_tick(state)
-        except Exception:
-            pass
-        try:
-            self.query_one(MarketTicker).update_prices(state.prices)
-        except Exception:
-            pass
-        try:
-            self.query_one(LiquidationStatsPanel).update_stats(state)
-        except Exception:
-            pass
-        try:
-            self.query_one(PositionsPanel).update_positions(state)
-        except Exception:
-            pass
-        try:
-            self.query_one(AIPanel).update_ai(state)
-        except Exception:
-            pass
-        try:
-            self.query_one(LogPanel).update_log(state)
-        except Exception:
-            pass
+        for name, refresh, arg in (
+            ("status bar", self.query_one(StatusBar).update_status, state),
+            ("tick panel", self.query_one(StrategyTickPanel).update_tick, state),
+            ("market ticker", self.query_one(MarketTicker).update_prices, state.prices),
+            ("positions panel", self.query_one(PositionsPanel).update_positions, state),
+            ("log panel", self.query_one(LogPanel).update_log, state),
+        ):
+            guarded(state, name, refresh, arg)
 
     def flash_stop_loss(self):
-        try:
-            self.query_one(PositionsPanel).trigger_stop_loss_flash()
-        except Exception:
-            pass
+        self.query_one(PositionsPanel).trigger_stop_loss_flash()

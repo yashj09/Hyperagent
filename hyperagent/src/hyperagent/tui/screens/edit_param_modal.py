@@ -22,9 +22,9 @@ from typing import Any, Callable, Optional
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Grid, Horizontal, Vertical
+from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, Static
+from textual.widgets import Button, Input, Static
 
 from hyperagent.tui.param_schema import ParamSpec
 
@@ -154,7 +154,8 @@ class EditParamModal(ModalScreen[Optional[Any]]):
             self.spec.format(self.spec.max) if self.spec.max is not None else None
         )
         if lo is not None and hi is not None:
-            return f"Range: {lo} – {hi}"
+            unit = "  (type 0.5 for 0.5%)" if self.spec.kind == "pct" else ""
+            return f"Range: {lo} – {hi}{unit}"
         if lo is not None:
             return f"Min: {lo}"
         if hi is not None:

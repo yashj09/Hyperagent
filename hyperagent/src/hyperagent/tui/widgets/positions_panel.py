@@ -1,32 +1,54 @@
 """
 Live positions panel widget.
 
-Shows active positions with entry, size, PnL, trailing stop visualization,
-and take-profit targets. Flashes red on stop-loss events.
+Shows active positions with entry, size, PnL, stops and take-profit targets,
+and warns about exposure that is not managed here. Flashes red on stop-loss events.
 """
 
-import asyncio
+import time
 
 from textual.widgets import Static
 from rich.text import Text
 
 from hyperagent.core.state import AgentState, ActivePosition
+from hyperagent.tui.render import fmt_pnl, fmt_price
 
 
 class PositionsPanel(Static):
     """Displays active positions with live PnL and trailing-stop info."""
 
     def __init__(self, **kwargs):
-        super().__init__("POSITIONS\n" + "=" * 45 + "\n\n  No open positions.", id="positions-panel", **kwargs)
+        super().__init__("POSITIONS\n" + "=" * 30 + "\n\n  No open positions.", id="positions-panel", **kwargs)
         self._flash_active = False
 
     def update_positions(self, state: AgentState):
         """Rebuild the positions display from current state."""
         output = Text()
         output.append("ACTIVE POSITIONS\n", style="bold cyan")
-        output.append("=" * 55 + "\n", style="dim")
+        output.append("=" * 30 + "\n", style="dim")
 
-        positions = state.positions
+        untracked = sorted(state.untracked_coins)
+        if untracked:
+            output.append(
+                f"\n  ⚠ On the exchange but NOT managed here: {', '.join(untracked)}"
+                f" (${state.untracked_notional:,.0f})\n"
+                "  Their stops are not watched and entries in them are blocked. They "
+                "count towards the exposure cap.\n",
+                style="bold #d29922",
+            )
+
+        for entry in list(state.pending_entries):
+            output.append(
+                f"\n  ⚠ Entry order NOT confirmed: {entry.signal.direction} "
+                f"{entry.size:g} {entry.signal.coin}, sent "
+                f"{max(0, time.time() - entry.created_at):.0f}s ago\n"
+                "  It may have filled. All new entries wait until the exchange "
+                "has answered.\n",
+                style="bold #d29922",
+            )
+
+        # Worker threads append and remove while we render.
+        positions = list(state.positions)
         if not positions:
             # Explain *why* it's empty so "No positions" doesn't look
             # broken to a first-time user staring at a still screen.
@@ -53,9 +75,9 @@ class PositionsPanel(Static):
                 )
             # Show account info if available
             if state.account_value > 0:
-                output.append(f"\n  Account Value: ", style="dim")
+                output.append("\n  Account Value: ", style="dim")
                 output.append(f"${state.account_value:,.2f}\n", style="bold white")
-                output.append(f"  Available Margin: ", style="dim")
+                output.append("  Available Margin: ", style="dim")
                 output.append(f"${state.available_margin:,.2f}\n", style="white")
 
             self.update(output)
@@ -66,18 +88,18 @@ class PositionsPanel(Static):
 
         # Summary line
         total_pnl = sum(p.unrealized_pnl for p in positions)
-        output.append("\n" + "-" * 55 + "\n", style="dim")
-        output.append(f"  Total Unrealized PnL: ", style="dim")
-        if total_pnl >= 0:
-            output.append(f"+${total_pnl:.2f}\n", style="bold #3fb950")
-        else:
-            output.append(f"-${abs(total_pnl):.2f}\n", style="bold #f85149")
+        output.append("\n" + "-" * 30 + "\n", style="dim")
+        output.append("  Total Unrealized PnL: ", style="dim")
+        output.append(
+            f"{fmt_pnl(total_pnl)}\n",
+            style="bold #3fb950" if total_pnl >= 0 else "bold #f85149",
+        )
 
-        output.append(f"  Daily PnL: ", style="dim")
-        if state.daily_pnl >= 0:
-            output.append(f"+${state.daily_pnl:.2f}\n", style="#3fb950")
-        else:
-            output.append(f"-${abs(state.daily_pnl):.2f}\n", style="#f85149")
+        output.append("  Daily PnL: ", style="dim")
+        output.append(
+            f"{fmt_pnl(state.daily_pnl)}\n",
+            style="#3fb950" if state.daily_pnl >= 0 else "#f85149",
+        )
 
         self.update(output)
 
@@ -86,11 +108,12 @@ class PositionsPanel(Static):
         side_str = pos.side.upper()
         side_style = "bold #f85149" if pos.side == "short" else "bold #3fb950"
 
-        # Header: BTC SHORT @ $84,532
+        # Header: BTC SHORT @ $84,532 → $84,100
         output.append(f"\n  {pos.coin} ", style="bold white")
         output.append(f"{side_str}", style=side_style)
-        output.append(f" @ ", style="dim")
-        output.append(f"${pos.entry_price:,.2f}\n", style="white")
+        output.append(" @ ", style="dim")
+        output.append(fmt_price(pos.entry_price), style="white")
+        output.append(f" → {fmt_price(pos.current_price)}\n", style="dim")
 
         # Size
         notional = pos.size * pos.current_price if pos.current_price > 0 else pos.size * pos.entry_price
@@ -105,30 +128,26 @@ class PositionsPanel(Static):
             pnl_pct = (pnl / cost_basis) * 100
 
         output.append("    PnL: ", style="dim")
-        if pnl >= 0:
-            output.append(
-                f"+${pnl:.2f} (+{pnl_pct:.1f}%)\n",
-                style="bold #3fb950",
-            )
-        else:
-            output.append(
-                f"-${abs(pnl):.2f} ({pnl_pct:.1f}%)\n",
-                style="bold #f85149",
-            )
+        output.append(
+            f"{fmt_pnl(pnl)} ({pnl_pct:+.1f}%)\n",
+            style="bold #3fb950" if pnl >= 0 else "bold #f85149",
+        )
 
         # Stop-loss
-        output.append(f"    Stop: ", style="dim")
-        output.append(f"${pos.trailing_stop_price:,.2f}", style="#d29922")
-        output.append(" (trailing)\n", style="dim")
+        output.append("    Stop: ", style="dim")
+        output.append(fmt_price(pos.trailing_stop_price), style="#d29922")
+        output.append(" (trailing)  ", style="dim")
+        output.append(fmt_price(pos.stop_loss_price), style="#f85149")
+        output.append(" (hard)\n", style="dim")
 
         # High-water mark
         hwm_label = "HWM" if pos.side == "long" else "LWM"
         output.append(f"    Trail {hwm_label}: ", style="dim")
-        output.append(f"${pos.high_water_mark:,.2f}\n", style="white")
+        output.append(f"{fmt_price(pos.high_water_mark)}\n", style="white")
 
         # Take-profit
-        output.append(f"    TP: ", style="dim")
-        output.append(f"${pos.take_profit_price:,.2f}\n", style="#3fb950")
+        output.append("    TP: ", style="dim")
+        output.append(f"{fmt_price(pos.take_profit_price)}\n", style="#3fb950")
 
     def trigger_stop_loss_flash(self):
         """

@@ -5,28 +5,24 @@ Detects Bollinger Band squeeze (BB inside Keltner Channel) as a
 compression signal, then trades the breakout with ATR-adaptive
 thresholds and volume confirmation.
 
-Key fixes from research:
-  - Fixed 0.1% threshold → ATR-adaptive (1.5 * ATR)
-  - Added BB/Keltner squeeze detection (TTM Squeeze concept)
-  - Added volume confirmation (1.5x average)
-  - 5m → 15m candles (less noise)
-  - Continuation check (wait 1 candle after breakout)
-  - All 8 monitored assets (was only 3)
-  - Wider stops: 2.5% SL, 5% TP, 2% trail
+Works on closed 15m candles: [-2] is the breakout bar, [-1] the continuation
+bar, and the squeeze must have happened before the breakout bar.
+Thresholds: BREAKOUT_ATR_MULT, BREAKOUT_SQUEEZE_BARS, BREAKOUT_VOLUME_MULT.
+Exits: 5% TP and a 2% trail. The trail starts inside the 2.5% hard stop, so
+that stop only sets the exchange backup stop.
 """
 
-import asyncio
 import logging
-import time
-from typing import Optional, Dict, List
+from typing import Optional
 
 import pandas as pd
 import ta
 from hyperliquid.info import Info
 
 from hyperagent import config
+from hyperagent.core.candle_cache import CandleCache
 from hyperagent.core.state import AgentState, Signal
-from hyperagent.strategies.base import BaseStrategy
+from hyperagent.strategies.base import BaseStrategy, has_nan
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +31,7 @@ class VolatilityBreakoutStrategy(BaseStrategy):
 
     def __init__(self, mainnet_info: Info, candle_cache=None):
         self.info = mainnet_info
-        self.candle_cache = candle_cache
+        self.candle_cache = candle_cache or CandleCache(mainnet_info)
 
     @property
     def name(self) -> str:
@@ -53,6 +49,7 @@ class VolatilityBreakoutStrategy(BaseStrategy):
         best_signal: Optional[Signal] = None
         best_score: float = 0
         diag = self.tick
+        unavailable = self.unavailable_coins(state)
 
         for coin in config.MONITORED_ASSETS:
             price = state.prices.get(coin, 0)
@@ -63,10 +60,23 @@ class VolatilityBreakoutStrategy(BaseStrategy):
             if diag:
                 diag.coins_evaluated += 1
 
-            candles = await self._fetch_candles(coin)
+            if coin in unavailable:
+                if diag:
+                    diag.reject("unavailable")
+                continue
+
+            candles = await self.candle_cache.get(
+                coin, config.BREAKOUT_CANDLE_INTERVAL, config.BREAKOUT_LOOKBACK_CANDLES
+            )
             if not candles or len(candles) < 25:
                 if diag:
                     diag.reject("candles_missing")
+                continue
+
+            bar_ts = candles[-1]["t"]
+            if self.traded_on_bar(state, coin, bar_ts):
+                if diag:
+                    diag.reject("already_traded_bar")
                 continue
 
             closes = pd.Series([float(c["c"]) for c in candles])
@@ -79,7 +89,7 @@ class VolatilityBreakoutStrategy(BaseStrategy):
             ).average_true_range()
             atr_val = atr.iloc[-1]
 
-            if atr_val <= 0:
+            if has_nan(atr_val) or atr_val <= 0:
                 if diag:
                     diag.reject("atr_zero")
                 continue
@@ -93,10 +103,6 @@ class VolatilityBreakoutStrategy(BaseStrategy):
 
             breakout_threshold = config.BREAKOUT_ATR_MULT * atr_val
 
-            if len(candles) < 3:
-                if diag:
-                    diag.reject("candles_missing")
-                continue
             prev_candle = candles[-2]
             prev_o = float(prev_candle.get("o", 0))
             prev_c = float(prev_candle.get("c", 0))
@@ -124,7 +130,7 @@ class VolatilityBreakoutStrategy(BaseStrategy):
                 prev_move < 0 and lat_c < lat_o
             )
 
-            avg_vol = volumes.iloc[-21:-1].mean() if len(volumes) >= 21 else volumes.mean()
+            avg_vol = volumes.iloc[-22:-2].mean()  # the 20 bars before the breakout
             prev_vol = volumes.iloc[-2]
             vol_ratio = prev_vol / avg_vol if avg_vol > 0 else 1.0
 
@@ -172,6 +178,7 @@ class VolatilityBreakoutStrategy(BaseStrategy):
                 stop_loss_pct=0.025,
                 take_profit_pct=0.050,
                 trailing_stop_pct=0.020,
+                bar_ts=bar_ts,
             )
 
         return best_signal
@@ -189,50 +196,11 @@ class VolatilityBreakoutStrategy(BaseStrategy):
         kc_lower = kc.keltner_channel_lband()
         kc_width = kc_upper - kc_lower
 
+        # Only bars before the breakout bar ([-2]) count as compression.
         squeeze_count = 0
-        lookback = min(24, len(closes) - 1)
-        for i in range(len(closes) - lookback, len(closes)):
-            if i >= 0 and bb_width.iloc[i] < kc_width.iloc[i]:
+        end = len(closes) - 2
+        for i in range(max(0, end - 24), end):
+            if bb_width.iloc[i] < kc_width.iloc[i]:
                 squeeze_count += 1
 
         return squeeze_count >= config.BREAKOUT_SQUEEZE_BARS
-
-    async def _fetch_candles(self, coin: str) -> List[dict]:
-        if self.candle_cache:
-            return await self.candle_cache.get(
-                coin, config.BREAKOUT_CANDLE_INTERVAL, config.BREAKOUT_LOOKBACK_CANDLES
-            )
-        try:
-            now_ms = int(time.time() * 1000)
-            interval_ms = 15 * 60 * 1000
-            start_ms = now_ms - (config.BREAKOUT_LOOKBACK_CANDLES * interval_ms)
-            candles = await asyncio.to_thread(
-                self.info.candles_snapshot,
-                coin,
-                config.BREAKOUT_CANDLE_INTERVAL,
-                start_ms,
-                now_ms,
-            )
-            return candles if candles else []
-        except Exception as e:
-            logger.debug(f"Failed to fetch 15m candles for {coin}: {e}")
-            return []
-
-    def get_config_schema(self) -> Dict:
-        return {
-            "atr_mult": {
-                "type": "float",
-                "default": config.BREAKOUT_ATR_MULT,
-                "description": "Breakout threshold as ATR multiple (1.5x)",
-            },
-            "squeeze_bars": {
-                "type": "int",
-                "default": config.BREAKOUT_SQUEEZE_BARS,
-                "description": "Min squeeze bars required (3)",
-            },
-            "volume_mult": {
-                "type": "float",
-                "default": config.BREAKOUT_VOLUME_MULT,
-                "description": "Min volume vs average (1.5x)",
-            },
-        }

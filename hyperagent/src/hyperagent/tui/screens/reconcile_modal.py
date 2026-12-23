@@ -5,16 +5,17 @@ Shown before workers start if HyperAgent detects positions on HL that
 it didn't open. User decides per-position: Adopt / Ignore / Close.
 
 UX: table of unknown positions with an editable "Action" column.
-Space or Enter on a row cycles Adopt -> Ignore -> Close -> Adopt.
-When the user is satisfied, they press Confirm to apply all actions.
-Cancel leaves every unactioned row as "Ignore" (safest default).
+Every row starts as Adopt: the modal only appears when the user opted in to
+adoption in the setup wizard. Space or Enter on a row cycles
+Adopt -> Close -> Ignore -> Adopt. Confirm applies the actions shown.
+Cancel ignores every row, whatever it shows: nothing is touched on HL.
 
 Result dismissed back to caller: Dict[coin -> action_string].
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from textual import on
 from textual.app import ComposeResult
@@ -23,9 +24,10 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Static
 
+from hyperagent.tui.render import fmt_price
 
-# The three possible actions. Cycling through them is linear.
-# "ignore" is the default — safest if the user cancels or skips a row.
+
+# Cycle order.
 ACTIONS = ["ignore", "adopt", "close"]
 
 
@@ -45,7 +47,6 @@ class ReconcileModal(ModalScreen[Dict[str, str]]):
     BINDINGS = [
         Binding("escape", "cancel", "Cancel", show=True),
         Binding("space", "cycle_action", "Cycle Action", show=True),
-        Binding("enter", "cycle_action", "Cycle Action", show=False),
         Binding("c", "confirm", "Confirm", show=True),
     ]
 
@@ -121,7 +122,7 @@ class ReconcileModal(ModalScreen[Dict[str, str]]):
             yield DataTable(id="reconcile-table")
             with Horizontal(id="reconcile-buttons"):
                 yield Button("Cancel (all ignore)", id="reconcile-cancel", variant="default")
-                yield Button("Confirm [c]", id="reconcile-confirm", variant="success")
+                yield Button("Confirm (c)", id="reconcile-confirm", variant="success")
 
     def on_mount(self) -> None:
         table = self.query_one("#reconcile-table", DataTable)
@@ -136,8 +137,8 @@ class ReconcileModal(ModalScreen[Dict[str, str]]):
                 coin,
                 pos.get("side", "?").upper(),
                 f"{pos.get('size', 0):g}",
-                f"${pos.get('entry_price', 0):,.2f}",
-                f"${pos.get('current_price', 0):,.2f}" if pos.get("current_price") else "—",
+                fmt_price(pos.get("entry_price", 0)),
+                fmt_price(pos["current_price"]) if pos.get("current_price") else "—",
                 self.actions[coin].upper(),
             )
 
@@ -148,7 +149,7 @@ class ReconcileModal(ModalScreen[Dict[str, str]]):
     # ------------------------------------------------------------------
 
     def action_cycle_action(self) -> None:
-        """Cycle the currently-highlighted row through Ignore / Adopt / Close."""
+        """Cycle the currently-highlighted row to its next action."""
         table = self.query_one("#reconcile-table", DataTable)
         cursor_row = table.cursor_row
         if cursor_row is None or cursor_row < 0 or cursor_row >= len(self._row_coins):
@@ -172,8 +173,13 @@ class ReconcileModal(ModalScreen[Dict[str, str]]):
         self.dismiss({coin: "ignore" for coin in self._row_coins})
 
     # ------------------------------------------------------------------
-    # Button wiring
+    # Event wiring
     # ------------------------------------------------------------------
+
+    # The focused table consumes Enter itself, so a screen binding never sees it.
+    @on(DataTable.RowSelected, "#reconcile-table")
+    def _on_row_selected(self) -> None:
+        self.action_cycle_action()
 
     @on(Button.Pressed, "#reconcile-confirm")
     def _on_confirm(self) -> None:

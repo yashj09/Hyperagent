@@ -5,7 +5,7 @@ questions, validates the agent-wallet pairing against Hyperliquid, then
 writes a `.env` file to the standard config location.
 
 Design notes:
-  * Pure stdlib (`input`, `getpass`, `webbrowser`, `pathlib`). No Textual
+  * Plain prompts (`input`, `getpass`, `webbrowser`). No Textual
     imports — keeps the wizard crash-proof relative to TUI bugs and lets
     it run on any terminal, including SSH/WSL where Textual can misbehave.
   * Ctrl-C / EOF at any step discards everything; next launch starts the
@@ -22,6 +22,8 @@ import webbrowser
 from pathlib import Path
 from typing import Dict, Optional
 
+from hyperagent import config
+from hyperagent.core.store import atomic_write
 from hyperagent.onboarding.validators import (
     PairingResult,
     is_valid_address,
@@ -227,6 +229,23 @@ def default_config_path() -> Path:
     return Path.home() / ".config" / "hyperagent" / ".env"
 
 
+def active_config_path() -> Path:
+    """The file setup must edit: the one the next launch will read.
+
+    A ./.env without HyperAgent keys belongs to some other project; never
+    write a private key into it.
+    """
+    override = os.environ.get("HYPERAGENT_ENV_FILE")
+    if override:
+        return Path(override).expanduser()
+    path = config.ENV_FILE_PATH
+    if path and any(
+        k.startswith("HL_") or k == "TESTNET_PRIVATE_KEY" for k in load_existing(path)
+    ):
+        return path
+    return default_config_path()
+
+
 def run_wizard(existing: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Run the wizard and return a config dict ready for save_config().
 
@@ -321,7 +340,7 @@ def run_wizard(existing: Optional[Dict[str, str]] = None) -> Dict[str, str]:
 
     # --- Step 6: Validate pairing ----------------------------------------
     print(_bold("6) Verifying"))
-    print(_dim("  Checking that Hyperliquid can see your main address…"))
+    print(_dim("  Checking that the agent is approved for your main address…"))
     result: PairingResult = verify_agent_pairing(
         agent_key, main_addr, testnet=(network == "testnet")
     )
@@ -331,94 +350,22 @@ def run_wizard(existing: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         print("Nothing was saved. Check that you approved the agent on the")
         print(f"right network ({network}) and try again.")
         raise KeyboardInterrupt
-    print(_green("  ✓ main address reachable on " + network))
-    print(_dim(
-        "  (Final proof-of-approval happens on your first trade — if the"
-        "\n  agent wasn't approved correctly, the TUI will show a clear error.)"
-    ))
+    print(_green("  ✓ agent approved on " + network))
     print()
 
-    # --- Step 7a: AI reasoning -------------------------------------------
-    # Loops below honor `skip` as an explicit escape hatch. The user may
-    # have answered "y" and then changed their mind (no key on hand,
-    # decided to use a different AWS account, etc.) — without this, the
-    # only way out was Ctrl-C, which dropped the entire wizard.
-    print(_bold("7) AI trade explanations (optional)"))
     cfg: Dict[str, str] = {}
-    if _yes_no(
-        "Enable AI explanations via AWS Bedrock (Claude Haiku)?",
-        default=bool(existing.get("AWS_ACCESS_KEY_ID")),
-    ):
-        skipped = False
-        while True:
-            raw = _prompt(
-                "  AWS_ACCESS_KEY_ID (or type 'skip')",
-                default=existing.get("AWS_ACCESS_KEY_ID") or None,
-            )
-            if raw.lower() == "skip":
-                print(_dim("  skipped — AI disabled, run `hyperagent setup` later to add"))
-                skipped = True
-                break
-            if raw:
-                cfg["AWS_ACCESS_KEY_ID"] = raw
-                break
-            print(_red("  required — enter a key or type 'skip' to disable AI"))
-        if not skipped:
-            while True:
-                raw = getpass.getpass(
-                    "  AWS_SECRET_ACCESS_KEY (hidden, or type 'skip') > "
-                ).strip()
-                if raw.lower() == "skip":
-                    print(_dim("  skipped — AI disabled"))
-                    cfg.pop("AWS_ACCESS_KEY_ID", None)  # don't save a half-config
-                    skipped = True
-                    break
-                secret = raw or existing.get("AWS_SECRET_ACCESS_KEY", "")
-                if secret:
-                    cfg["AWS_SECRET_ACCESS_KEY"] = secret
-                    break
-                print(_red("  required — enter a secret or type 'skip' to disable AI"))
-        if not skipped:
-            cfg["AWS_DEFAULT_REGION"] = _prompt(
-                "  AWS_DEFAULT_REGION",
-                default=existing.get("AWS_DEFAULT_REGION") or "us-east-1",
-            )
-    print()
-
-    # --- Step 7b: HypeDexer ----------------------------------------------
-    print(_bold("8) Liquidation Cascade v2 (optional)"))
-    if _yes_no(
-        "Enable the Liquidation Cascade v2 strategy (needs HypeDexer API key)?",
-        default=bool(existing.get("HYPEDEXER_API_KEY")),
-    ):
-        while True:
-            raw = getpass.getpass(
-                "  HYPEDEXER_API_KEY (hidden, or type 'skip') > "
-            ).strip()
-            if raw.lower() == "skip":
-                print(_dim("  skipped — cascade v2 disabled"))
-                break
-            key = raw or existing.get("HYPEDEXER_API_KEY", "")
-            if key:
-                cfg["HYPEDEXER_API_KEY"] = key
-                break
-            print(_red("  required — enter a key or type 'skip' to disable cascade v2"))
-    print()
-
     # --- Step 8: Summary + confirm ---------------------------------------
     cfg["HL_NETWORK"] = network
     cfg["HL_MAIN_ADDRESS"] = main_addr
     cfg["HL_AGENT_PRIVATE_KEY"] = agent_key
     cfg["HL_RECONCILE_ON_BOOT"] = "1" if reconcile else "0"
 
-    print(_bold("9) Review"))
+    print(_bold("7) Review"))
     print(f"  Network:     {network}")
     print(f"  Main addr:   {main_addr[:6]}…{main_addr[-4:]}")
     print(f"  Agent key:   0x…{agent_key[-4:]}  {_dim('(hidden, saved)')}")
-    print(f"  AI:          {'enabled' if cfg.get('AWS_ACCESS_KEY_ID') else 'disabled'}")
-    print(f"  HypeDexer:   {'enabled' if cfg.get('HYPEDEXER_API_KEY') else 'disabled'}")
     print(f"  Reconcile:   {'yes' if reconcile else 'no'}")
-    print(f"  Config file: {default_config_path()}")
+    print(f"  Config file: {active_config_path()}")
     print()
 
     if not _yes_no("Save and launch?", default=True):
@@ -432,43 +379,44 @@ def run_wizard(existing: Optional[Dict[str, str]] = None) -> Dict[str, str]:
 # Persistence
 # ---------------------------------------------------------------------------
 
-def save_config(cfg: Dict[str, str], path: Optional[Path] = None) -> Path:
-    """Write the wizard's dict to a .env file with chmod 600.
+_MANAGED_KEYS = (
+    "HL_NETWORK",
+    "HL_MAIN_ADDRESS",
+    "HL_AGENT_PRIVATE_KEY",
+    "HL_RECONCILE_ON_BOOT",
+)
 
-    Keys are written in a stable order for readability. Values are written
-    raw (no quoting) — they're all hex strings, ISO codes, or enum-like
-    flags, none of which need shell escaping.
+
+def save_config(cfg: Dict[str, str], path: Optional[Path] = None) -> Path:
+    """Set the wizard's keys in a .env file (mode 0600), keeping other lines.
+
+    Values are written raw (no quoting) — they're all hex strings or
+    enum-like flags, none of which need shell escaping.
     """
     path = path or default_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = {k: cfg[k] for k in _MANAGED_KEYS if k in cfg}
 
-    order = [
-        "HL_NETWORK",
-        "HL_MAIN_ADDRESS",
-        "HL_AGENT_PRIVATE_KEY",
-        "HL_RECONCILE_ON_BOOT",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_DEFAULT_REGION",
-        "HYPEDEXER_API_KEY",
-    ]
+    if path.is_file():
+        existing = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    else:
+        existing = [
+            "# HyperAgent config - generated by `hyperagent setup`",
+            "# TESTNET AGENT WALLET ONLY. Never paste a mainnet or main-wallet key here.",
+            "",
+        ]
 
-    lines = [
-        "# HyperAgent config - generated by `hyperagent setup`",
-        "# TESTNET AGENT WALLET ONLY. Never paste a mainnet or main-wallet key here.",
-        "",
-    ]
-    for key in order:
-        if key in cfg and cfg[key] != "":
-            lines.append(f"{key}={cfg[key]}")
-
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:
-        # Windows / weird filesystems — best effort. Not a hard failure.
-        pass
+    lines = [ln for ln in existing if _line_key(ln) not in pending]
+    lines += [f"{k}={v}" for k, v in pending.items() if v != ""]
+    atomic_write(path, "\n".join(lines) + "\n")
     return path
+
+
+def _line_key(line: str) -> str:
+    """Variable name of a KEY=VALUE line; "" for comments and anything else."""
+    line = line.strip()
+    if line.startswith("#") or "=" not in line:
+        return ""
+    return line.split("=", 1)[0].strip().removeprefix("export ").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -480,12 +428,8 @@ def load_existing(path: Path) -> Dict[str, str]:
     out: Dict[str, str] = {}
     if not path.is_file():
         return out
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        out[k.strip()] = v.strip()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        key = _line_key(line)
+        if key:
+            out[key] = line.split("=", 1)[1].strip().strip("'\"")
     return out

@@ -9,38 +9,68 @@ stop-loss monitoring.
 
 import asyncio
 import logging
+import secrets
+import threading
 import time
-from typing import Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from logging.handlers import RotatingFileHandler
+from typing import Dict, List, Optional, Set, Tuple
 
+from eth_account import Account
 from textual.app import App, ComposeResult
 from textual.widgets import Header, Footer, TabbedContent, TabPane
 from textual.binding import Binding
 from textual import work
 
 from hyperagent import config
-from hyperagent.core.state import AgentState, Signal, ActivePosition
-from hyperagent.core.client import HyperLiquidClient
-from hyperagent.core.risk import RiskManager
+from hyperagent.core.state import ActivePosition, AgentState, PendingEntry, Signal
+from hyperagent.core.client import HyperLiquidClient, TradeResult
+from hyperagent.core.risk import MIN_ORDER_USD, RiskManager
 from hyperagent.core.regime import RegimeDetector
 from hyperagent.core.candle_cache import CandleCache
-from hyperagent.core.hypedexer_client import HypeDexerClient
-from hyperagent.core.liquidation_aggregator import LiquidationAggregator
+from hyperagent.core.store import (
+    account_address, load_state, lock_state, save_state, state_path,
+)
+from hyperagent.strategies.base import BaseStrategy
 from hyperagent.strategies.trend_follower import TrendFollowerStrategy
 from hyperagent.strategies.momentum import MomentumStrategy
 from hyperagent.strategies.funding_sniper import FundingSniperStrategy
 from hyperagent.strategies.volatility_breakout import VolatilityBreakoutStrategy
 from hyperagent.strategies.pairs_reversion import PairsReversionStrategy
-from hyperagent.strategies.liquidation_cascade_v2 import LiquidationCascadeV2Strategy
-from hyperagent.strategies.ai_wrapper import AIWrapper
 from hyperagent.tui.screens.dashboard import DashboardScreen
 from hyperagent.tui.screens.strategy_config import StrategyConfigScreen
 from hyperagent.tui.screens.trade_journal import TradeJournalScreen
 from hyperagent.tui.screens.analytics import AnalyticsScreen
 from hyperagent.tui.screens.confirm_kill_modal import ConfirmKillModal
 from hyperagent.tui.screens.reconcile_modal import ReconcileModal
+from hyperagent.onboarding.wizard import save_config
+from hyperagent.tui.render import guarded
 from hyperagent.tui.tuning_advice import suggest as _suggest_params, probe_alternatives
 
 logger = logging.getLogger(__name__)
+
+ACCOUNT_SYNC_INTERVAL = 30
+# Entries stop when the last successful sync is older than this.
+MAX_SYNC_AGE = 120
+# metaAndAssetCtxs costs 20 of the 1200 weight/min allowed per IP, and
+# funding/OI move slowly.
+META_POLL_INTERVAL = 60
+MAX_PRICE_OUTAGE = 30
+# An order may not be sent later than this after its signal was generated.
+MAX_SIGNAL_AGE = 60
+# A pair is only a hedge if the second leg filled at least this much.
+MIN_HEDGE_FILL = 0.9
+# The exchange refuses an entry that arrives after its expiry, which is computed
+# from our clock.
+MAX_CLOCK_OFFSET = 10
+# How long one leg may stay open alone while the other's outcome is unknown.
+MAX_HEDGE_WAIT = 120
+# Refusals that concern one coin: the next-best coin may still be traded.
+COIN_REFUSALS = {
+    "untracked_position", "not_tradeable", "duplicate_coin", "bar_already_traded",
+    "cooldown", "correlation", "size_below_min", "no_price", "hedge_too_large",
+}
 
 
 class HyperAgentApp(App):
@@ -55,7 +85,6 @@ class HyperAgentApp(App):
         Binding("s", "switch_tab('tab-strategy')", "Strategy"),
         Binding("j", "switch_tab('tab-journal')", "Journal"),
         Binding("n", "switch_tab('tab-analytics')", "Analytics"),
-        Binding("a", "toggle_ai", "Toggle AI"),
         Binding("k", "kill_positions", "Kill All"),
         Binding("q", "quit", "Quit"),
     ]
@@ -72,19 +101,31 @@ class HyperAgentApp(App):
         self._shutting_down: bool = False
 
         self.state = AgentState()
-        self.state.ai_enabled = config.AI_ENABLED_DEFAULT
 
         self.client = HyperLiquidClient(testnet=True)
         self.risk = RiskManager(self.client, self.state)
 
+        if load_state(self.state):
+            self.state.add_log(
+                f"[INIT] Restored {len(self.state.positions)} open position(s), "
+                f"{len(self.state.trade_history)} past trade(s)"
+            )
+        self.risk.roll_daily()
+
+        # Held for a whole entry, sync or reconciliation, network calls
+        # included. Without it a sync that read the exchange just before an
+        # entry filled would record the new position as closed.
+        self._order_lock = threading.Lock()
+        self._last_sync: float = 0.0  # monotonic; 0 = never
+        self._reconcile_pending: bool = config.HL_RECONCILE_ON_BOOT
+        self._persisted: Optional[tuple] = None
+        self._failing: Set[str] = set()  # see _log_failure
+        self._prices_ok_at: float = time.monotonic()
+        self._price_outage: bool = False
+        self._closers: List[threading.Thread] = []  # see _stop_monitor_cycle
+
         self.candle_cache = CandleCache(self.client.info)
         self.regime_detector = RegimeDetector(self.client.info, self.candle_cache)
-
-        # HypeDexer client + aggregator power the Liquidation Cascade v2 strategy.
-        # Initialized regardless of whether the strategy is active, so users can
-        # switch to it at runtime without a restart.
-        self.hypedexer = HypeDexerClient()
-        self.liq_aggregator = LiquidationAggregator(self.hypedexer)
 
         self.strategies = {
             "trend_follower": TrendFollowerStrategy(self.client.info, self.candle_cache),
@@ -92,22 +133,13 @@ class HyperAgentApp(App):
             "funding_carry": FundingSniperStrategy(self.client.info, self.candle_cache),
             "volatility_breakout": VolatilityBreakoutStrategy(self.client.info, self.candle_cache),
             "pairs_reversion": PairsReversionStrategy(self.client.info, self.candle_cache),
-            "liquidation_cascade_v2": LiquidationCascadeV2Strategy(self.client.info, self.candle_cache),
         }
-        self.ai_wrapper: AIWrapper | None = None
-        self._last_ai_error_logged: Optional[str] = None
-        # Tracks whether we've already warned the user about a slow Bedrock
-        # call this slowdown window. Reset when latency recovers, so a
-        # fresh slowdown produces a fresh warning.
-        self._ai_slow_warned: bool = False
         # Timestamp of the last "Silent for Nm — see Tuning suggestions"
         # log line. We re-emit every SUGGESTIONS_REPEAT_INTERVAL_SEC while
         # the strategy stays silent so users who missed the first line
         # (joined late, scrolled past it) get another chance. 0 means no
         # line has been emitted for the current stale streak.
         self._silent_hint_last_emitted_at: float = 0.0
-
-        self._prev_prices: dict = {}
 
         self.state.add_log("[INIT] HyperAgent v2 starting up...")
         self.state.add_log(f"[INIT] Monitoring: {', '.join(config.MONITORED_ASSETS)}")
@@ -141,13 +173,16 @@ class HyperAgentApp(App):
         """Start background workers and set up the refresh timer."""
         self.state.add_log("[INIT] Mounting TUI and starting workers...")
 
+        # The default has 5 threads on a single-core machine: the background loops
+        # would take them all and the kill switch would never get to run.
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(32))
+
         # Start background loops
         self.run_price_feed()
         self.run_strategy()
         self.run_stop_loss_monitor()
         self.run_regime_detector()
-        self.run_liquidation_poller()
-        self.run_equity_tracker()
+        self.run_account_sync()
 
         # Periodic UI refresh
         self.set_interval(
@@ -158,14 +193,19 @@ class HyperAgentApp(App):
             "[SAFETY] Testnet mode locked — mainnet trading is disabled."
         )
 
-        # Startup reconciliation only runs when the user opted in via the
-        # wizard (step 2). Previously this fired on every boot, which was
-        # noisy and surprised users who'd already reconciled. The flag is
-        # one-shot — we clear it from ~/.config/hyperagent/.env below once
-        # the reconcile worker finishes, so the next boot stays quiet.
-        if config.HL_RECONCILE_ON_BOOT:
-            self.run_reconcile_on_startup()
-            self._clear_reconcile_flag()
+        key = config.HL_AGENT_PRIVATE_KEY
+        if key and Account.from_key(key).address.lower() == account_address():
+            warning = (
+                "Trading with the account's own key, which can also withdraw. "
+                "Run `hyperagent setup` to switch to an agent wallet."
+            )
+            self.state.add_log(f"[SAFETY] WARNING: {warning}")
+            self.notify(warning, severity="warning", timeout=30)
+
+    def on_unmount(self) -> None:
+        # Also reached when the app exits without action_quit (e.g. a crash);
+        # the worker threads would otherwise keep the process alive.
+        self._shutting_down = True
 
     # ------------------------------------------------------------------
     # Actions
@@ -193,29 +233,15 @@ class HyperAgentApp(App):
         the worst-case shutdown delay is ~1 second regardless of the
         nominal interval.
         """
-        end = time.time() + seconds
-        while time.time() < end and not self._shutting_down:
-            remaining = end - time.time()
-            time.sleep(min(step, max(0.0, remaining)))
+        end = time.monotonic() + seconds  # the wall clock can be set back
+        while (remaining := end - time.monotonic()) > 0 and not self._shutting_down:
+            time.sleep(min(step, remaining))
 
     def action_switch_tab(self, tab_id: str) -> None:
         """Switch to a specific tab by ID."""
         try:
             tabs = self.query_one(TabbedContent)
             tabs.active = tab_id
-        except Exception:
-            pass
-
-    def action_toggle_ai(self) -> None:
-        """Toggle the AI assistant on/off."""
-        self.state.ai_enabled = not self.state.ai_enabled
-        status = "ENABLED" if self.state.ai_enabled else "DISABLED"
-        self.state.add_log(f"[AI] AI assistant {status}")
-
-        # Sync the strategy config switch
-        try:
-            strategy_screen = self.query_one(StrategyConfigScreen)
-            strategy_screen.refresh_state(self.state)
         except Exception:
             pass
 
@@ -227,54 +253,42 @@ class HyperAgentApp(App):
         """Bound to 'k' — confirm then flatten ALL open positions."""
         count = len(self.state.positions)
         self.app.push_screen(
-            ConfirmKillModal(coins=None, position_count=count),
+            ConfirmKillModal(position_count=count),
             self._on_kill_confirmed_all,
         )
 
-    def close_position_by_coin(self, coin: str) -> None:
-        """Called from UI widgets (e.g. position rows) to close a single coin.
-
-        Wrapped in the same confirmation modal as the bulk kill — never
-        fire a destructive market-close without explicit user confirmation.
-        """
-        matching = [p for p in self.state.positions if p.coin == coin]
-        if not matching:
-            self.state.add_log(f"[KILL] No open position in {coin}")
-            return
-        self.app.push_screen(
-            ConfirmKillModal(coins=[coin], position_count=len(matching)),
-            lambda confirmed: self._on_kill_confirmed_coin(confirmed, coin),
-        )
-
     def _on_kill_confirmed_all(self, confirmed: bool | None) -> None:
-        """Callback from ConfirmKillModal for the 'close all' path."""
-        if not confirmed:
-            return
-        self._run_force_close(coins=None)
-
-    def _on_kill_confirmed_coin(self, confirmed: bool | None, coin: str) -> None:
-        """Callback from ConfirmKillModal for the per-coin path."""
-        if not confirmed:
-            return
-        self._run_force_close(coins=[coin])
+        """Callback from ConfirmKillModal."""
+        if confirmed:
+            self._run_force_close()
 
     @work(exclusive=False, thread=True, group="kill_switch")
-    def _run_force_close(self, coins: list[str] | None) -> None:
+    def _run_force_close(self) -> None:
         """Drive risk.force_close and pipe its log messages into the TUI log.
 
         Must run in a worker thread (not on the main loop) because it's
         invoked from a modal-dismiss callback, where `asyncio.run()` would
         error out with "cannot be called from a running event loop".
-        exclusive=False so a second kill (e.g. user closes another coin
-        before the first finishes) isn't silently dropped.
+        exclusive=False so a second kill before the first finishes isn't
+        silently dropped. Never waits for _order_lock: an entry in flight sees
+        killed_at and is not sent, or closes its position as soon as it filled.
         """
+        # Before force_close() looks at the positions: an entry tracks its position
+        # first and checks this second, so one of the two always closes it.
+        self.state.killed_at = time.time()
+        for entry in list(self.state.pending_entries):
+            self.state.add_log(
+                f"[KILL] The outcome of the {entry.signal.coin} entry order is not known "
+                "yet; if it filled, it is closed as soon as that is confirmed"
+            )
         try:
-            messages = asyncio.run(self.risk.force_close(coins))
+            messages = asyncio.run(self.risk.force_close())
             for msg in messages:
                 self.state.add_log(msg)
         except Exception as exc:
             self.state.add_log(f"[KILL] ERROR: {exc}")
             logger.exception("Kill switch error")
+        self._persist()
 
     # ------------------------------------------------------------------
     # UI refresh (called by set_interval from the main thread)
@@ -282,33 +296,26 @@ class HyperAgentApp(App):
 
     def _refresh_display(self) -> None:
         """Push latest state into all screen widgets."""
-        try:
-            dashboard = self.query_one(DashboardScreen)
-            dashboard.refresh_data(self.state)
-        except Exception:
-            pass
+        if self.state.flash_stop_loss:
+            self.state.flash_stop_loss = False
+            guarded(
+                self.state, "stop-loss flash",
+                lambda: self.screen_stack[0].query_one(DashboardScreen).flash_stop_loss(),
+            )
 
-        try:
-            journal = self.query_one(TradeJournalScreen)
-            journal.refresh_journal(self.state)
-        except Exception:
-            pass
-
-        try:
-            analytics = self.query_one(AnalyticsScreen)
-            analytics.refresh_data(self.state)
-        except Exception:
-            pass
-
-        # Strategy config screen: drives the tuning-suggestions panel,
-        # which reads state.last_tick to decide whether to show advice.
-        # Previously refresh_state() was only called on AI toggle, so the
-        # panel would never update otherwise.
-        try:
-            strategy_screen = self.query_one(StrategyConfigScreen)
-            strategy_screen.refresh_state(self.state)
-        except Exception:
-            pass
+        for name, screen, method in (
+            ("dashboard", DashboardScreen, "refresh_data"),
+            ("journal", TradeJournalScreen, "refresh_journal"),
+            ("analytics", AnalyticsScreen, "refresh_data"),
+            ("strategy", StrategyConfigScreen, "refresh_state"),
+        ):
+            # The query must run inside the guard; a modal on top hides these.
+            guarded(
+                self.state, name,
+                lambda s=screen, m=method: [
+                    getattr(w, m)(self.state) for w in self.screen_stack[0].query(s)
+                ],
+            )
 
         # Tab-label badge: an amber bullet on "Strategy" when there are
         # live coaching suggestions. Dashboard users see it via peripheral
@@ -328,69 +335,34 @@ class HyperAgentApp(App):
         # successful price fetch, so single 429s don't compound forever.
         # Sequence: 30s, 60s, 120s, 240s, then capped.
         consecutive_429s = 0
+        next_meta = 0.0
 
         while not self._shutting_down:
             try:
                 prices = asyncio.run(self.client.get_prices())
-                consecutive_429s = 0  # success resets the counter
-                # Filter to monitored assets only
-                filtered = {
+                if prices:  # {} means the client is still backing off
+                    consecutive_429s = 0
+                # A held coin that was switched off still needs its price and
+                # funding, or its strategy could never close it.
+                wanted = set(config.MONITORED_ASSETS)
+                wanted |= {p.coin for p in list(self.state.positions)}
+                self.state.prices = {
                     coin: price
-                    for coin, price in prices.items()
-                    if coin in config.MONITORED_ASSETS
+                    for coin, price in (prices or self.state.prices).items()
+                    if coin in wanted
                 }
-                if filtered:
-                    self._prev_prices = self.state.prices.copy()
-                    self.state.prices = filtered
 
-                    # Update position prices via risk manager
-                    self.risk.update_position_prices(filtered)
-
-                # Fetch OI and funding from meta — surfaced in analytics and
-                # used by funding-carry / regime-detection paths.
-                # The client returns {} on rate-limit; other failures (SDK
-                # shape change, malformed response) must not kill the price
-                # loop but also must not stay invisible — funding_sniper
-                # silently trading on stale funding is worse than a loud log.
-                try:
-                    meta = asyncio.run(self.client.get_meta_and_asset_ctxs())
-                    if meta and len(meta) > 1:
-                        universe = meta[0].get("universe", [])
-                        contexts = meta[1] if isinstance(meta[1], list) else []
-                        for i, ctx in enumerate(contexts):
-                            if i < len(universe) and isinstance(ctx, dict):
-                                coin = universe[i].get("name", "")
-                                if coin in config.MONITORED_ASSETS:
-                                    oi = ctx.get("openInterest")
-                                    if oi:
-                                        self.state.open_interest[coin] = float(oi)
-                                    funding = ctx.get("funding")
-                                    if funding:
-                                        self.state.funding_rates[coin] = float(funding)
-                except Exception as exc:
-                    logger.exception("meta/funding fetch failed")
-                    self.state.add_log(
-                        f"[PRICE] funding/OI fetch error: {str(exc)[:80]}"
-                    )
-
-                # Try to fetch account info (client returns {} on rate-limit).
-                try:
-                    account = asyncio.run(self.client.get_account_info())
-                    if account:
-                        margin_summary = account.get("marginSummary", {})
-                        self.state.account_value = float(
-                            margin_summary.get("accountValue", 0)
+                # Other failures than a rate limit (SDK shape change, malformed
+                # response) must not kill the price loop, nor stay invisible.
+                if time.monotonic() >= next_meta:
+                    next_meta = time.monotonic() + META_POLL_INTERVAL
+                    try:
+                        self._refresh_funding(wanted)
+                    except Exception as exc:
+                        logger.exception("meta/funding fetch failed")
+                        self.state.add_log(
+                            f"[PRICE] funding/OI fetch error: {str(exc)[:80]}"
                         )
-                        self.state.available_margin = float(
-                            margin_summary.get("totalMarginUsed", 0)
-                        )
-                        avail = self.state.account_value - self.state.available_margin
-                        self.state.available_margin = max(0, avail)
-                except Exception as exc:
-                    logger.exception("account info fetch failed")
-                    self.state.add_log(
-                        f"[PRICE] account info fetch error: {str(exc)[:80]}"
-                    )
 
             except Exception as exc:
                 msg = str(exc)
@@ -403,7 +375,7 @@ class HyperAgentApp(App):
                     self.state.add_log(
                         f"[PRICE] Rate-limited (x{consecutive_429s}) — backing off {backoff}s"
                     )
-                    time.sleep(backoff)
+                    self._interruptible_sleep(backoff)
                     continue
                 # Non-429 errors: log a single short line, no multi-line dump.
                 self.state.add_log(f"[PRICE] Error: {msg[:80]}")
@@ -411,130 +383,98 @@ class HyperAgentApp(App):
 
             self._interruptible_sleep(config.PRICE_POLL_INTERVAL)
 
+    def _refresh_funding(self, wanted: Set[str]) -> None:
+        """Replace funding and open interest. Rates that cannot be refreshed
+        keep their old timestamp, so the strategies can tell they are stale."""
+        meta = asyncio.run(self.client.get_meta_and_asset_ctxs())
+        if not meta:  # rate-limited
+            return
+        ctxs = {
+            asset["name"]: ctx
+            for asset, ctx in zip(meta[0]["universe"], meta[1])
+            if asset["name"] in wanted
+        }
+        self.state.open_interest = {
+            c: float(ctx["openInterest"]) for c, ctx in ctxs.items() if ctx.get("openInterest")
+        }
+        self.state.funding_rates = {
+            c: float(ctx["funding"]) for c, ctx in ctxs.items() if ctx.get("funding") is not None
+        }
+        self.state.funding_updated = time.time()
+
     @work(exclusive=True, thread=True, group="strategy")
     def run_strategy(self):
         """Run the active strategy — fast loop, instant execution."""
         self.state.add_log("[STRATEGY] Strategy worker started")
-        time.sleep(3)
+        self._interruptible_sleep(3)
+        next_exits = 0.0
 
         while not self._shutting_down:
-            if not self.state.is_running:
-                time.sleep(1)
-                continue
-
             try:
+                # Stop only blocks entries; open positions stay managed.
+                if time.monotonic() >= next_exits:
+                    next_exits = time.monotonic() + config.STRATEGY_POLL_INTERVAL
+                    self._run_strategy_exits()
+
                 strategy_name = self.state.active_strategy
                 strategy = self.strategies.get(strategy_name)
-                if not strategy:
-                    time.sleep(1)
+                if not self.state.is_running or not strategy:
+                    self._interruptible_sleep(1)
                     continue
 
-                # Attach a fresh diagnostics record BEFORE invoking the
-                # strategy. The strategy mutates it via reject()/note_candidate()
-                # so the dashboard can render *why* a tick produced no signal.
-                # Binding before the AIWrapper call is important because the
-                # wrapper delegates to `self.strategy.generate_signal`, which
-                # reads `self.tick` on the inner strategy — not on the wrapper.
-                diag = strategy.begin_tick(strategy_name)
-
-                if self.state.ai_enabled:
-                    if not self.ai_wrapper or self.ai_wrapper.strategy is not strategy:
-                        self.ai_wrapper = AIWrapper(strategy)
-                        self._last_ai_error_logged = None
-                    signal = asyncio.run(self.ai_wrapper.generate_signal(self.state))
-                    # Surface AI failures to the TUI log, but only when the
-                    # error *changes* — otherwise we'd spam every 15s loop.
-                    err = self.ai_wrapper.last_error
-                    if err and err != self._last_ai_error_logged:
-                        self.state.add_log(
-                            f"[AI] Reasoning unavailable: {err[:80]} — "
-                            f"check AWS creds (run `hyperagent setup`)"
-                        )
-                        self._last_ai_error_logged = err
-                    elif not err:
-                        self._last_ai_error_logged = None
-                    # One-time warning when Bedrock is slow. Threshold tuned
-                    # so we don't nag on typical 1-2s completions.
-                    latency = self.ai_wrapper.last_latency_ms
-                    if latency and latency > 3000 and not self._ai_slow_warned:
-                        self.state.add_log(
-                            f"[AI] Bedrock call took {latency}ms — "
-                            f"region cold-start or slow network; loop will feel slower"
-                        )
-                        self._ai_slow_warned = True
-                    elif latency and latency < 2000:
-                        # Reset the warning if performance recovers, so a
-                        # future slowdown gets flagged again.
-                        self._ai_slow_warned = False
-                else:
-                    signal = asyncio.run(strategy.generate_signal(self.state))
-
-                # Finalize the diagnostics record and publish it atomically.
-                # Single pointer-swap — dashboard readers get a consistent
-                # snapshot without needing a lock.
-                diag.finished_at = time.time()
-                if signal:
-                    diag.signal_fired = True
-                    diag.signal_coin = signal.coin
-                    diag.signal_direction = signal.direction
-                    diag.signal_score = signal.score
-                self.state.last_tick = diag
-                self.state.last_tick_time = diag.finished_at
-
-                # Compact one-line heartbeat — proves the loop is alive AND
-                # shows the user WHY nothing fired. One line per tick so the
-                # 100-line log buffer isn't flooded.
-                self.state.add_log(
-                    f"[TICK {strategy_name} {diag.elapsed_ms}ms] {diag.summary()}"
-                )
-
-                # Silent-strategy coaching. Update the state-backed surface
-                # that ALL three UI renderers read (Dashboard Tick row,
-                # Strategy tab badge, Strategy screen panel). Repeat the
-                # dashboard log line every SUGGESTIONS_REPEAT_INTERVAL_SEC
-                # instead of once-per-streak so users who missed the first
-                # line get another chance.
-                self._update_coaching_surface(signal is not None)
-
-                if signal:
-                    self.state.active_signals.append(signal)
-                    self.state.add_log(
-                        f"[SIGNAL] {signal.strategy}: {signal.direction} {signal.coin} "
-                        f"score={signal.score:.0f} ({signal.confidence})"
-                    )
-                    if signal.ai_reasoning:
-                        self.state.add_log(f"[AI] {signal.ai_reasoning[:120]}")
-
-                    # Run gates in cheapest-first order. Each rejection is
-                    # recorded in state.rejected_signals so the UI can show
-                    # opportunity-cost and post-mortem stats.
-                    existing_coins = {p.coin for p in self.state.positions}
-                    if signal.coin in self.state.reconciliation_ignored:
-                        # User explicitly chose "Ignore" at startup for a
-                        # pre-existing HL position on this coin — respect
-                        # that for the whole session.
-                        self.state.add_rejected_signal(signal, "reconciliation_ignored")
-                    elif signal.coin in existing_coins:
-                        self.state.add_rejected_signal(signal, "duplicate_coin")
-                    elif not self.risk.is_cooled_down(signal.coin):
-                        self.state.add_log(f"[RISK] Cooldown active for {signal.coin}")
-                        self.state.add_rejected_signal(signal, "cooldown")
-                    elif not self.risk.check_correlation_guard(
-                        signal.coin, signal.direction
-                    ):
-                        self.state.add_rejected_signal(signal, "correlation")
-                    elif not self.risk.check_net_directional(signal.direction):
-                        self.state.add_rejected_signal(signal, "net_directional")
-                    elif not self.risk.check_daily_limits():
-                        self.state.add_rejected_signal(signal, "daily_loss_or_maxpos")
-                    else:
-                        self._execute_signal(signal)
+                self._strategy_tick(strategy_name, strategy)
 
             except Exception as exc:
                 self.state.add_log(f"[STRATEGY] Error: {exc}")
                 logger.exception("Strategy error")
 
             self._interruptible_sleep(config.STRATEGY_POLL_INTERVAL)
+
+    def _strategy_tick(self, strategy_name: str, strategy: BaseStrategy) -> None:
+        """Trade the best signal, or the next-best one if its coin is refused."""
+        tradeable = asyncio.run(self.client.tradeable_coins())
+        self.state.skip_coins = set(config.MONITORED_ASSETS) - tradeable
+        fired = False
+
+        for attempt in range(len(config.MONITORED_ASSETS) + 1):
+            # Attach a fresh diagnostics record BEFORE invoking the
+            # strategy. The strategy mutates it via reject()/note_candidate()
+            # so the dashboard can render *why* a tick produced no signal.
+            diag = strategy.begin_tick(strategy_name)
+            signal = asyncio.run(strategy.generate_signal(self.state))
+
+            # Finalize the diagnostics record and publish it atomically.
+            # Single pointer-swap — dashboard readers get a consistent
+            # snapshot without needing a lock.
+            diag.finished_at = time.time()
+            if signal:
+                fired = True
+                diag.signal_fired = True
+                diag.signal_coin = signal.coin
+                diag.signal_direction = signal.direction
+                diag.signal_score = signal.score
+            self.state.last_tick = diag
+            self.state.last_tick_time = diag.finished_at
+
+            # Compact one-line heartbeat — proves the loop is alive AND
+            # shows the user WHY nothing fired. One line per tick so the
+            # 100-line log buffer isn't flooded.
+            if attempt == 0:
+                self.state.add_log(
+                    f"[TICK {strategy_name} {diag.elapsed_ms}ms] {diag.summary()}"
+                )
+            if not signal:
+                break
+
+            self.state.add_log(
+                f"[SIGNAL] {signal.strategy}: {signal.direction} {signal.coin} "
+                f"score={signal.score:.0f} ({signal.confidence})"
+            )
+            if self._handle_signal(signal) not in COIN_REFUSALS:
+                break
+            self.state.skip_coins = self.state.skip_coins | {signal.coin}
+
+        self._update_coaching_surface(fired)
 
     def _update_coaching_surface(self, signal_fired: bool) -> None:
         """Maintain state.silent_tick_count + state.active_suggestions.
@@ -544,7 +484,7 @@ class HyperAgentApp(App):
           - TabbedContent's Strategy tab label (amber badge)
           - StrategyConfigScreen's SuggestionsPanel (full details)
 
-        Called once per strategy tick from run_strategy. Also emits the
+        Called once per strategy tick. Also emits the
         Dashboard log hint (repeating every SUGGESTIONS_REPEAT_INTERVAL_SEC
         while silent).
         """
@@ -602,208 +542,403 @@ class HyperAgentApp(App):
             )
             self._silent_hint_last_emitted_at = now
 
-    def _execute_signal(self, signal: Signal):
-        """Execute a trade based on a signal. Called from strategy worker thread."""
-        try:
-            coin = signal.coin
-            price = self.state.prices.get(coin, 0)
+    # ------------------------------------------------------------------
+    # Entries (strategy worker thread)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _legs(signal: Signal) -> List[Tuple[str, str]]:
+        legs = [(signal.coin, signal.direction)]
+        if signal.hedge_coin and signal.hedge_direction:
+            legs.append((signal.hedge_coin, signal.hedge_direction))
+        return legs
+
+    def _handle_signal(self, signal: Signal) -> Optional[str]:
+        """Open the signal's trade, or return the reason why a gate refused it."""
+        # Bounded wait: this thread also runs the strategy exits.
+        reason = "sync_in_progress"
+        if self._order_lock.acquire(timeout=10):
+            try:
+                reason = self._entry_blocker(signal) or self._execute_signal(signal)
+            except Exception as exc:
+                reason = "error"
+                self.state.add_log(f"[TRADE] ERROR on {signal.coin}: {exc}")
+                logger.exception("Trade execution error")
+            finally:
+                self._order_lock.release()
+        if reason:
+            self.state.add_log(f"[RISK] {signal.coin} entry refused: {reason}")
+            self.state.add_rejected_signal(signal, reason)
+        self._persist()
+        return reason
+
+    def _entry_blocker(self, signal: Signal) -> Optional[str]:
+        """Return why this signal must not be traded, or None."""
+        if not self.state.is_running or self._shutting_down:
+            return "stopped"
+        if self.state.pending_entries:
+            return "pending_entry"
+        if not self._persist():
+            return "state_not_saved"
+        if not self._last_sync or time.monotonic() - self._last_sync > MAX_SYNC_AGE:
+            return "not_synced"
+        offset = self.client.clock_offset
+        if offset is None or abs(offset) > MAX_CLOCK_OFFSET:
+            return "clock_offset"  # _sync_positions logs the details
+
+        legs = self._legs(signal)
+        tradeable = asyncio.run(self.client.tradeable_coins())
+        with self.state._lock:
+            open_coins = {p.coin for p in self.state.positions}
+            unmanaged = self.state.untracked_coins | self.state.reconciliation_ignored
+            traded_bars = {
+                (t.signal.coin, t.signal.bar_ts)
+                for t in self.state.positions + self.state.trade_history
+            }
+
+        for coin, direction in legs:
+            if coin in unmanaged:
+                return "untracked_position"
+            if coin not in tradeable:
+                return "not_tradeable"
+            if coin in open_coins:
+                return "duplicate_coin"
+            if signal.bar_ts is not None and (coin, signal.bar_ts) in traded_bars:
+                return "bar_already_traded"
+            if not self.risk.is_cooled_down(coin):
+                return "cooldown"
+            if not self.risk.check_correlation_guard(coin, direction):
+                return "correlation"
+
+        if len(open_coins) + len(legs) > config.MAX_CONCURRENT_POSITIONS:
+            return "max_positions"
+        if not self.risk.check_net_directional(signal.direction):
+            return "net_directional"
+        if not self.risk.check_daily_limits():
+            return "daily_loss_or_maxpos"
+        return None
+
+    def _execute_signal(self, signal: Signal) -> Optional[str]:
+        """Open every leg of the signal. Returns a reason if nothing was sent."""
+        legs = self._legs(signal)
+        prices = asyncio.run(self.client.get_exchange_prices())
+        sizes = []
+        notional_usd = 0.0
+        for coin, _ in legs:
+            price = prices.get(coin, 0)
             if price <= 0:
-                self.state.add_log(f"[TRADE] No price for {coin}, skipping")
-                return
-
-            size = self.risk.calculate_position_size(coin, price, signal)
-
-            # Skip-trade floor: calculate_position_size returns 0 when the
-            # dynamic scalars push the notional below MIN_POSITION_SIZE_USD.
-            # In that case, don't force a floor-sized position — just record
-            # the rejection and wait for a better setup.
+                return "no_price"
+            # 0 when the dynamic scalars push the notional below
+            # MIN_POSITION_SIZE_USD: wait for a better setup instead.
+            if sizes and signal.hedge_ratio:
+                # Sized from the primary, not by its own volatility: otherwise
+                # the pair is a directional bet and not the spread we measured.
+                hedge_usd = notional_usd * signal.hedge_ratio
+                if hedge_usd > config.MAX_POSITION_SIZE_USD:
+                    return "hedge_too_large"
+                size = self.client.format_size(hedge_usd / price, coin)
+                if size * price < MIN_ORDER_USD:
+                    return "size_below_min"
+            else:
+                size = self.risk.calculate_position_size(coin, price, signal)
             if size <= 0:
+                return "size_below_min"
+            sizes.append(size)
+            notional_usd += size * price
+        if not self.risk.check_total_exposure(notional_usd):
+            return "exposure"
+
+        primary = self._open_leg(signal, sizes[0])
+        if primary is None or len(legs) == 1 or not self._is_open(primary):
+            return None
+
+        # Same pair_id on both legs: the risk manager closes them together.
+        hedge = self._open_leg(
+            replace(
+                signal,
+                coin=signal.hedge_coin,
+                direction=signal.hedge_direction,
+                reason=f"Hedge leg for {signal.coin}",
+                hedge_coin=None,
+                hedge_direction=None,
+            ),
+            sizes[1] * min(1.0, primary.size / sizes[0]),
+            primary=primary,
+        )
+        if hedge is None and self.state.pending_entries:
+            # It may have filled. Keep the primary until that is settled; if it
+            # did not, _exit_reason closes the primary.
+            return None
+        # The primary may also have been stopped out while the hedge filled.
+        if hedge is None or not self._is_open(primary):
+            leftover = [p for p in (primary, hedge) if p and self._is_open(p)]
+            if leftover:
                 self.state.add_log(
-                    f"[TRADE] {coin} sized below min — skipping (vol/score too weak)"
+                    f"[TRADE] Pair {signal.coin}/{signal.hedge_coin} is incomplete; "
+                    f"closing {leftover[0].coin} to avoid naked exposure"
                 )
-                self.state.add_rejected_signal(signal, "size_below_min")
-                return
+                self._close(leftover, tag="TRADE", reason="hedge_failed")
+        return None
 
-            # Total-exposure cap must run AFTER sizing — needs the notional.
-            notional_usd = size * price
-            if not self.risk.check_total_exposure(notional_usd):
-                self.state.add_rejected_signal(signal, "exposure")
-                return
+    def _open_leg(
+        self, signal: Signal, size: float, primary: Optional[ActivePosition] = None
+    ) -> Optional[ActivePosition]:
+        """Send one market order. Returns the position if it is open and protected.
 
-            side = "buy" if signal.direction == "LONG" else "sell"
-            result = asyncio.run(self.client.place_market_order(coin, side, size))
-
-            if result.success and result.executed_size > 0:
-                entry_price = result.executed_price
-                is_long = signal.direction == "LONG"
-
-                sl_pct = signal.stop_loss_pct or config.INITIAL_STOP_PCT
-                tp_pct = signal.take_profit_pct or config.TAKE_PROFIT_PCT
-                trail_pct = signal.trailing_stop_pct or config.TRAILING_STOP_PCT
-
-                if is_long:
-                    sl_price = entry_price * (1 - sl_pct)
-                    tp_price = entry_price * (1 + tp_pct) if tp_pct else entry_price * 2
-                    trail_price = entry_price * (1 - trail_pct)
-                else:
-                    sl_price = entry_price * (1 + sl_pct)
-                    tp_price = entry_price * (1 - tp_pct) if tp_pct else entry_price * 0.5
-                    trail_price = entry_price * (1 + trail_pct)
-
-                position = ActivePosition(
-                    coin=coin,
-                    side="long" if is_long else "short",
-                    entry_price=entry_price,
-                    current_price=entry_price,
-                    size=result.executed_size,
-                    stop_loss_price=sl_price,
-                    take_profit_price=tp_price,
-                    trailing_stop_price=trail_price,
-                    high_water_mark=entry_price,
-                    signal=signal,
-                    entry_time=time.time(),
-                    pair_id=signal.pair_id,
-                )
-                # State mutations under the lock; risk manager reads these
-                # from other threads and can't tolerate torn writes.
-                with self.state._lock:
-                    self.state.positions.append(position)
-                    self.state.last_trade_time[coin] = time.time()
-
-                asyncio.run(self.risk.on_position_opened(position))
-
-                self.state.add_log(
-                    f"[TRADE] Opened {signal.direction} {coin} "
-                    f"size={result.executed_size} @ ${entry_price:,.2f} "
-                    f"SL={sl_pct:.1%} TP={tp_pct:.1%} Trail={trail_pct:.1%}"
-                )
-
-                # Execute hedge leg for pairs trading
-                if signal.hedge_coin and signal.hedge_direction:
-                    self._execute_hedge_leg(signal)
-
-            elif result.error_message:
-                # Include computed size/notional so "invalid size" rejections
-                # from HL are actionable instead of opaque.
-                self.state.add_log(
-                    f"[TRADE] Failed: {result.error_message} "
-                    f"(coin={coin} size={size} notional=${size * price:.2f})"
-                )
-        except Exception as exc:
-            self.state.add_log(f"[TRADE] Execution error: {exc}")
-            logger.exception("Trade execution error")
-
-    def _execute_hedge_leg(self, signal: Signal):
-        """Execute the hedge leg for pairs trading.
-
-        Carries the same pair_id as the primary leg so the risk manager
-        closes both atomically when either trailing stop fires.
+        *primary* is the leg already open when this one hedges it.
         """
+        coin = signal.coin
+        entry = PendingEntry(
+            signal=signal, cloid=f"0x{secrets.token_hex(16)}", size=size,
+            is_hedge=primary is not None, created_at=time.time(),
+        )
+
+        def before_send() -> Optional[str]:
+            """The last step before the order leaves; a reason aborts it."""
+            entry.created_at = time.time()
+            with self.state._lock:
+                self.state.pending_entries.append(entry)
+            if not self._persist():
+                return "state_not_saved"
+            # The price and leverage requests may have taken a while.
+            if self.state.killed_at >= signal.timestamp:
+                return "kill_switch"
+            if primary is not None:
+                return None if self._is_open(primary) else "the primary leg was closed"
+            if not self.state.is_running or self._shutting_down:
+                return "stopped"
+            if abs(time.time() - signal.timestamp) > MAX_SIGNAL_AGE:
+                return "signal_too_old"
+            return None
+
         try:
-            hedge_coin = signal.hedge_coin
-            hedge_price = self.state.prices.get(hedge_coin, 0)
-            if hedge_price <= 0:
-                self.state.add_log(f"[TRADE] No price for hedge {hedge_coin}")
-                return
-
-            hedge_size = self.risk.calculate_position_size(
-                hedge_coin, hedge_price, signal
-            )
-            if hedge_size <= 0:
-                # Hedge leg undersized — primary leg is now naked. Close it
-                # immediately rather than hold an unintentional directional trade.
-                self.state.add_log(
-                    f"[TRADE] Hedge {hedge_coin} sized below min — closing primary "
-                    f"leg {signal.coin} to avoid naked exposure"
-                )
-                try:
-                    asyncio.run(self.client.close_position(signal.coin))
-                    with self.state._lock:
-                        self.state.positions = [
-                            p for p in self.state.positions
-                            if p.coin != signal.coin or p.pair_id != signal.pair_id
-                        ]
-                except Exception:
-                    logger.exception("Failed to unwind primary leg after hedge size=0")
-                return
-
-            hedge_side = "buy" if signal.hedge_direction == "LONG" else "sell"
-
-            result = asyncio.run(
-                self.client.place_market_order(hedge_coin, hedge_side, hedge_size)
-            )
-
-            if result.success and result.executed_size > 0:
-                entry_price = result.executed_price
-                is_long = signal.hedge_direction == "LONG"
-
-                sl_pct = signal.stop_loss_pct or config.INITIAL_STOP_PCT
-                trail_pct = signal.trailing_stop_pct or config.TRAILING_STOP_PCT
-
-                if is_long:
-                    sl_price = entry_price * (1 - sl_pct)
-                    tp_price = entry_price * 2
-                    trail_price = entry_price * (1 - trail_pct)
-                else:
-                    sl_price = entry_price * (1 + sl_pct)
-                    tp_price = entry_price * 0.5
-                    trail_price = entry_price * (1 + trail_pct)
-
-                hedge_signal = Signal(
-                    coin=hedge_coin,
-                    direction=signal.hedge_direction,
-                    strategy=signal.strategy,
-                    score=signal.score,
-                    confidence=signal.confidence,
-                    reason=f"Hedge leg for {signal.coin}",
-                    stop_loss_pct=signal.stop_loss_pct,
-                    take_profit_pct=signal.take_profit_pct,
-                    trailing_stop_pct=signal.trailing_stop_pct,
-                    pair_id=signal.pair_id,
-                )
-                position = ActivePosition(
-                    coin=hedge_coin,
-                    side="long" if is_long else "short",
-                    entry_price=entry_price,
-                    current_price=entry_price,
-                    size=result.executed_size,
-                    stop_loss_price=sl_price,
-                    take_profit_price=tp_price,
-                    trailing_stop_price=trail_price,
-                    high_water_mark=entry_price,
-                    signal=hedge_signal,
-                    entry_time=time.time(),
-                    pair_id=signal.pair_id,
-                )
-                with self.state._lock:
-                    self.state.positions.append(position)
-                    self.state.last_trade_time[hedge_coin] = time.time()
-
-                asyncio.run(self.risk.on_position_opened(position))
-
-                self.state.add_log(
-                    f"[TRADE] Hedge {signal.hedge_direction} {hedge_coin} "
-                    f"size={result.executed_size} @ ${entry_price:,.2f} "
-                    f"(pair_id={signal.pair_id[:20] if signal.pair_id else 'none'})"
-                )
-            elif result.error_message:
-                # Hedge market order failed. Primary leg is now naked — unwind it.
-                self.state.add_log(
-                    f"[TRADE] Hedge order failed ({result.error_message}); "
-                    f"closing primary leg {signal.coin}"
-                )
-                try:
-                    asyncio.run(self.client.close_position(signal.coin))
-                    with self.state._lock:
-                        self.state.positions = [
-                            p for p in self.state.positions
-                            if p.coin != signal.coin or p.pair_id != signal.pair_id
-                        ]
-                except Exception:
-                    logger.exception("Failed to unwind primary leg after hedge failure")
+            result = asyncio.run(self.client.place_market_order(
+                coin, "buy" if signal.direction == "LONG" else "sell", size,
+                cloid=entry.cloid, before_send=before_send,
+            ))
         except Exception as exc:
-            self.state.add_log(f"[TRADE] Hedge execution error: {exc}")
-            logger.exception("Hedge execution error")
+            logger.exception("Order for %s failed", coin)
+            if entry not in self.state.pending_entries:  # failed before sending
+                self._drop_entry(entry, str(exc))
+                return None
+            self.state.add_log(f"[TRADE] No reply to the {coin} order: {exc}")
+            return self._settle_entry(entry)
+
+        if not result.success:
+            self._drop_entry(entry, result.error_message)
+            return None
+        return self._entry_filled(entry, result)
+
+    def _drop_entry(self, entry: PendingEntry, why: Optional[str]) -> None:
+        """Forget an entry order that certainly did not fill."""
+        coin = entry.signal.coin
+        self.state.add_log(f"[TRADE] Failed: {why} (coin={coin} size={entry.size})")
+        with self.state._lock:
+            self.state.pending_entries = [
+                e for e in self.state.pending_entries if e is not entry
+            ]
+            # Cooldown, so a persistent rejection isn't resent on every tick.
+            self.state.last_trade_time[coin] = time.time()
+        self._persist()
+
+    def _settle_entry(self, entry: PendingEntry) -> Optional[ActivePosition]:
+        """Ask the exchange what became of an order whose reply never arrived.
+
+        Caller must hold _order_lock. The entry stays pending, which blocks all
+        other entries, until there is a definite answer.
+        """
+        coin = entry.signal.coin
+        try:
+            result = asyncio.run(
+                self.client.resolve_entry(
+                    coin, entry.cloid, entry.created_at, entry.signal.direction == "LONG"
+                )
+            )
+        except Exception as exc:
+            self._log_failure(
+                entry.cloid,
+                f"[TRADE] ERROR: outcome of the {coin} order is unknown ({exc}) — "
+                "no entries until the exchange confirms it",
+            )
+            return None
+        self._failing.discard(entry.cloid)
+        if result is None:
+            self._drop_entry(entry, "the order never filled")
+            return None
+        return self._entry_filled(entry, result)
+
+    def _entry_filled(
+        self, entry: PendingEntry, result: TradeResult
+    ) -> Optional[ActivePosition]:
+        """Track and protect a filled entry. None if it had to be closed again."""
+        signal, entry_price = entry.signal, result.executed_price
+        is_long = signal.direction == "LONG"
+        sl_pct = signal.stop_loss_pct or config.INITIAL_STOP_PCT
+        tp_pct = signal.take_profit_pct or config.TAKE_PROFIT_PCT
+        trail_pct = signal.trailing_stop_pct or config.TRAILING_STOP_PCT
+        sign = 1 if is_long else -1
+        if entry.is_hedge:
+            # A hedge leg has no profit target of its own.
+            tp_price = entry_price * (2 if is_long else 0.5)
+        else:
+            tp_price = entry_price * (1 + sign * tp_pct)
+
+        position = ActivePosition(
+            coin=signal.coin,
+            side="long" if is_long else "short",
+            entry_price=entry_price,
+            current_price=entry_price,
+            size=result.executed_size,
+            stop_loss_price=entry_price * (1 - sign * sl_pct),
+            take_profit_price=tp_price,
+            trailing_stop_price=entry_price * (1 - sign * trail_pct),
+            high_water_mark=entry_price,
+            signal=signal,
+            # A fill that was looked up has the exchange's time, right even if our
+            # clock was fast.
+            entry_time=min(entry.created_at, result.timestamp),
+            pair_id=signal.pair_id,
+        )
+        self.state.add_log(
+            f"[TRADE] Opened {signal.direction} {signal.coin} size={position.size} "
+            f"@ ${entry_price:,.6g} SL={sl_pct:.1%} Trail={trail_pct:.1%}"
+            + (" (hedge)" if entry.is_hedge else f" TP={tp_pct:.1%}")
+        )
+        if not self._track_and_protect(position, entry):
+            return None
+        if entry.is_hedge and position.size < MIN_HEDGE_FILL * entry.size:
+            self.state.add_log(
+                f"[TRADE] Hedge {signal.coin} filled only {position.size:g} of "
+                f"{entry.size:g}; closing the pair"
+            )
+            with self.state._lock:
+                pair = [
+                    p for p in self.state.positions
+                    if p is position or (p.pair_id and p.pair_id == position.pair_id)
+                ]
+            self._close(pair, tag="TRADE", reason="hedge_failed")
+            return None
+        return position
+
+    def _track_and_protect(
+        self, position: ActivePosition, entry: Optional[PendingEntry] = None
+    ) -> bool:
+        """Track a position and place its native stop; close it if that fails."""
+        with self.state._lock:
+            # Together, so that every saved state has exactly one of the two.
+            self.state.positions.append(position)
+            self.state.pending_entries = [
+                e for e in self.state.pending_entries if e is not entry
+            ]
+            self.state.last_trade_time[position.coin] = time.time()
+        self._persist()
+        if entry and self.state.killed_at >= entry.signal.timestamp:
+            self._close([position], tag="KILL", reason="manual")
+            if not self._is_open(position):
+                return False
+        try:
+            if asyncio.run(self.risk.on_position_opened(position)):
+                return True
+        except Exception as exc:
+            self.state.add_log(f"[RISK] ERROR placing stops for {position.coin}: {exc}")
+            logger.exception("on_position_opened failed")
+        self.state.add_log(
+            f"[RISK] {position.coin} has no native stop on the exchange — closing it"
+        )
+        self._close([position], tag="RISK", reason="no_native_stop")
+        return False
+
+    # ------------------------------------------------------------------
+    # Exits
+    # ------------------------------------------------------------------
+
+    def _is_open(self, position: ActivePosition) -> bool:
+        with self.state._lock:
+            return any(p is position for p in self.state.positions)
+
+    def _close(self, positions: List[ActivePosition], tag: str, reason: str) -> None:
+        self._close_exits([(pos, tag, reason) for pos in positions])
+
+    def _close_exits(self, exits: List[Tuple[ActivePosition, str, str]]) -> None:
+        """Close through the risk manager, which retries whatever stays open."""
+        try:
+            for msg in asyncio.run(self.risk.close_all(exits)):
+                self.state.add_log(msg)
+        except Exception as exc:
+            self.state.add_log(f"[RISK] ERROR closing positions: {exc}")
+            logger.exception("close_positions failed")
+        self._persist()
+
+    def _run_strategy_exits(self) -> None:
+        """Close positions whose own strategy asks for it."""
+        for pos in list(self.state.positions):
+            # Closing one leg of a pair closes its sibling too.
+            if not self._is_open(pos):
+                continue
+            try:
+                reason = self._exit_reason(pos)
+            except Exception as exc:
+                self.state.add_log(f"[EXIT] ERROR: exit check for {pos.coin} failed: {exc}")
+                logger.exception("Exit check failed for %s", pos.coin)
+                continue
+            if reason:
+                self._close([pos], tag="EXIT", reason=reason)
+
+    def _exit_reason(self, pos: ActivePosition) -> Optional[str]:
+        with self.state._lock:
+            has_sibling = any(
+                p.pair_id == pos.pair_id and p is not pos for p in self.state.positions
+            ) or any(
+                e.signal.pair_id == pos.pair_id
+                and time.time() - e.created_at < MAX_HEDGE_WAIT
+                for e in self.state.pending_entries
+            )
+        # E.g. the app was killed between opening the two legs.
+        if pos.pair_id and not has_sibling:
+            return "hedge_missing"
+        strategy = self.strategies.get(pos.signal.strategy)
+        if strategy is None:
+            return None
+        return asyncio.run(strategy.should_exit(pos, self.state))
+
+    def _log_failure(self, key: str, message: str) -> None:
+        """Log something that is retried every few seconds once per outage.
+        Remove *key* from _failing when it works again."""
+        first = key not in self._failing
+        logger.error(message, exc_info=first)
+        if first:
+            self._failing.add(key)
+            self.state.add_log(message)
+
+    def _persist(self) -> bool:
+        """Save the state if anything worth keeping changed since the last save.
+        False if the file on disk is out of date."""
+        state = self.state
+        with state._lock:
+            snapshot = (
+                state.daily_pnl, state.daily_date, state.total_trades,
+                len(state.trade_history), sum(t.pnl for t in state.trade_history),
+                tuple(state.last_trade_time.items()),
+                tuple(
+                    (p.coin, p.side, p.size, p.entry_price, p.stop_loss_price,
+                     p.take_profit_price, p.trailing_stop_price, p.high_water_mark)
+                    for p in state.positions
+                ),
+                tuple(e.cloid for e in state.pending_entries),
+                sum(len(t.unsettled) for t in state.trade_history), state.killed_at,
+            )
+        if snapshot == self._persisted:
+            return True
+        try:
+            save_state(state)
+        except Exception as exc:
+            self._log_failure(
+                "save", f"[STATE] ERROR: could not save state, entries blocked: {exc}"
+            )
+            return False
+        self._persisted = snapshot
+        self._failing.discard("save")
+        return True
 
     @work(exclusive=True, thread=True, group="stop_loss")
     def run_stop_loss_monitor(self):
@@ -811,25 +946,75 @@ class HyperAgentApp(App):
         self.state.add_log("[RISK] Stop-loss monitor started")
 
         while not self._shutting_down:
-            if self.state.positions:
-                try:
-                    messages = asyncio.run(self.risk.check_trailing_stops())
-                    for msg in messages:
-                        self.state.add_log(msg)
-                        if "[STOP-LOSS TRIGGERED]" in msg:
-                            # Trigger the flash on the dashboard
-                            self.call_from_thread(self._flash_stop_loss)
-                except Exception as exc:
-                    self.state.add_log(f"[RISK] Stop monitor error: {exc}")
-                    logger.exception("Stop-loss monitor error")
+            try:
+                self._stop_monitor_cycle()
+            except Exception as exc:
+                self.state.add_log(f"[RISK] ERROR in stop monitor: {exc}")
+                logger.exception("Stop-loss monitor error")
 
             self._interruptible_sleep(config.STOP_LOSS_POLL_INTERVAL)
+        # The app ends after this worker: closes still running must be booked and
+        # saved first. Every request in them has a timeout.
+        self._join_closers()
+
+    def _join_closers(self) -> None:
+        for thread in self._closers:
+            thread.join()
+
+    def _stop_monitor_cycle(self) -> None:
+        if self.state.positions:
+            self._refresh_position_prices()
+            # Runs even without fresh prices: it also retries failed closes.
+            messages, exits = self.risk.find_exits()
+            for msg in messages:
+                self.state.add_log(msg)
+            if any("[STOP-LOSS TRIGGERED]" in msg for msg in messages):
+                self.state.flash_stop_loss = True
+            self._closers = [t for t in self._closers if t.is_alive()]
+            if exits:
+                # On its own: a hanging close must not delay the next price check.
+                closer = threading.Thread(target=self._close_exits, args=(exits,))
+                self._closers.append(closer)
+                closer.start()
+        else:
+            self._prices_ok_at = time.monotonic()
+            self._price_outage = False
+        self._persist()
+
+    def _refresh_position_prices(self) -> None:
+        """Mark positions to the exchange they trade on, and report outages."""
+        coins = {p.coin for p in self.state.positions}
+        error = ""
+        try:
+            prices = asyncio.run(self.client.get_exchange_prices())
+        except Exception as exc:
+            prices, error = {}, f": {exc}"
+            logger.warning("Exchange prices unavailable: %s", exc)
+        if prices:
+            self.risk.update_position_prices(prices)
+
+        missing = coins - prices.keys()
+        if not missing:
+            if self._price_outage:
+                self.state.add_log("[RISK] Exchange prices are back — stops active again")
+            self._prices_ok_at = time.monotonic()
+            self._price_outage = False
+        elif (
+            not self._price_outage
+            and time.monotonic() - self._prices_ok_at > MAX_PRICE_OUTAGE
+        ):
+            self._price_outage = True
+            self.state.add_log(
+                f"[RISK] ERROR: no price for {', '.join(sorted(missing))} in over "
+                f"{MAX_PRICE_OUTAGE}s{error} — software stops are BLIND, only native "
+                "exchange stops protect these positions"
+            )
 
     @work(exclusive=True, thread=True, group="regime")
     def run_regime_detector(self):
         """Classify market regimes every REGIME_UPDATE_INTERVAL seconds."""
         self.state.add_log("[REGIME] Regime detector started")
-        time.sleep(10)
+        self._interruptible_sleep(10)
 
         while not self._shutting_down:
             try:
@@ -845,87 +1030,133 @@ class HyperAgentApp(App):
 
             self._interruptible_sleep(config.REGIME_UPDATE_INTERVAL)
 
-    def _clear_reconcile_flag(self) -> None:
-        """Flip HL_RECONCILE_ON_BOOT=0 in the user's .env after one fire.
+    # ------------------------------------------------------------------
+    # Account sync & reconciliation
+    # ------------------------------------------------------------------
 
-        The wizard sets this to 1 when the user opts in; we set it back to
-        0 so subsequent boots don't re-prompt. Best-effort — if the .env
-        isn't writable we just log and move on.
-        """
-        path = config.ENV_FILE_PATH
-        if path is None or not path.is_file():
-            return
+    @work(exclusive=True, thread=True, group="account")
+    def run_account_sync(self):
+        """Keep tracked positions and equity in line with the exchange."""
+        next_sync = 0.0
+        while not self._shutting_down:
+            try:
+                if not self._last_sync or time.monotonic() >= next_sync:
+                    next_sync = time.monotonic() + ACCOUNT_SYNC_INTERVAL
+                    self._account_cycle()
+                elif self.state.pending_entries:
+                    with self._order_lock:
+                        self._settle_pending_entries()
+            except Exception as exc:
+                self.state.add_log(f"[SYNC] ERROR: {exc}")
+                logger.exception("Account sync error")
+            self._interruptible_sleep(5)
+
+    def _account_cycle(self) -> None:
+        self.risk.roll_daily()
+        with self._order_lock:
+            # First, or the sync would take a filled entry for a foreign position.
+            self._settle_pending_entries()
+            synced = self._sync_positions()
+        self._refresh_equity()
+        # A pending entry must not be offered for adoption as well.
+        if synced and self._reconcile_pending and not self.state.pending_entries:
+            self._start_reconcile()
+
+    def _settle_pending_entries(self) -> None:
+        """Caller must hold _order_lock."""
+        for entry in list(self.state.pending_entries):
+            self._settle_entry(entry)
+
+    def _sync_positions(self) -> bool:
+        """Caller must hold _order_lock."""
+        before = set(self.state.untracked_coins)
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-            new_lines = []
-            found = False
-            for line in lines:
-                if line.startswith("HL_RECONCILE_ON_BOOT="):
-                    new_lines.append("HL_RECONCILE_ON_BOOT=0")
-                    found = True
-                else:
-                    new_lines.append(line)
-            if not found:
-                new_lines.append("HL_RECONCILE_ON_BOOT=0")
-            path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-        except OSError as exc:
-            logger.warning("Could not clear reconcile flag: %s", exc)
-
-    @work(exclusive=True, thread=True, group="reconcile")
-    def run_reconcile_on_startup(self):
-        """One-shot reconciliation: detect HL positions we didn't open.
-
-        Runs once at app start, then exits. Pushes ReconcileModal if any
-        unknown positions are found; otherwise silently logs "clean start".
-
-        Implemented as a thread worker (not inline in on_mount) because:
-          - We can't block the Textual main thread on a network call.
-          - We need to wait briefly for price feed to populate current_price
-            so the modal can display it.
-        """
-        self.state.add_log("[RECONCILE] Checking HL for untracked positions...")
-        # Let the price feed warm up so current_price is available for
-        # the modal display. If we skip this, the Current column shows "—".
-        time.sleep(4)
-
-        try:
-            account = asyncio.run(self.client.get_account_info())
+            messages = asyncio.run(self.risk.sync_with_exchange())
         except Exception as exc:
-            self.state.add_log(
-                f"[RECONCILE] Network error fetching account_info: {exc}. "
-                "Proceeding without reconciliation — manually verify HL "
-                "positions before enabling the strategy."
+            self._log_failure(
+                "sync",
+                f"[SYNC] ERROR: could not sync with the exchange: {exc}"
+                + ("" if self._last_sync else " — no entries until this succeeds"),
             )
-            logger.exception("Reconcile fetch failed")
+            return False
+        for msg in messages:
+            self.state.add_log(msg)
+        if not self._last_sync or "sync" in self._failing:
+            self._failing.discard("sync")
+            self.state.add_log("[SYNC] In sync with the exchange")
+        self._last_sync = time.monotonic()
+        # Pressed while the clock was ahead: it would refuse every entry until
+        # real time caught up.
+        self.state.killed_at = min(self.state.killed_at, time.time())
+
+        offset = self.client.clock_offset
+        if offset is not None and abs(offset) <= MAX_CLOCK_OFFSET:
+            self._failing.discard("clock")
+        else:
+            self._log_failure(
+                "clock",
+                "[SYNC] ERROR: entries blocked: "
+                + ("the exchange did not tell its time" if offset is None else
+                   f"this computer's clock is {abs(offset):.0f}s "
+                   f"{'ahead of' if offset > 0 else 'behind'} the exchange's — correct it"),
+            )
+
+        new = self.state.untracked_coins - before
+        new -= {e.signal.coin for e in self.state.pending_entries}
+        if new and not self._reconcile_pending:
+            self.state.add_log(
+                f"[SYNC] To adopt or close {', '.join(sorted(new))}, run "
+                "`hyperagent setup` and answer yes to adopting positions."
+            )
+        self._persist()
+        return True
+
+    def _refresh_equity(self) -> None:
+        """Update account value and the Analytics equity curve."""
+        try:
+            equity, available = asyncio.run(self.client.get_equity())
+        except Exception as exc:
+            # 0 means unknown: entries are blocked rather than sized blindly.
+            self.state.account_value = 0.0
+            self.state.available_margin = 0.0
+            self._log_failure(
+                "equity", f"[SYNC] ERROR: equity unknown, entries blocked: {exc}"
+            )
             return
+        self._failing.discard("equity")
+        self.state.account_value = equity
+        self.state.available_margin = available
+        self.state.equity_history.append((time.time(), equity))
 
-        if not account:
-            self.state.add_log("[RECONCILE] No account data returned.")
-            return
+    def _start_reconcile(self) -> None:
+        """Ask the user about exchange positions we don't track.
 
-        # HL shape: {assetPositions: [{position: {coin, szi, entryPx, ...}}, ...]}
-        unknown: list[dict] = []
-        known_coins = {p.coin for p in self.state.positions}
-
-        for entry in account.get("assetPositions", []):
-            pos = entry.get("position", {}) if isinstance(entry, dict) else {}
-            coin = pos.get("coin")
-            szi = float(pos.get("szi", 0))
-            if not coin or szi == 0:
-                continue
-            if coin in known_coins:
-                # This session opened this position — already tracked locally.
-                continue
-            unknown.append({
+        Only when they opted in via the wizard (step 2). The flag is one-shot:
+        it is cleared once the question has been dealt with.
+        """
+        live = asyncio.run(self.client.get_open_positions())
+        prices = asyncio.run(self.client.get_exchange_prices())
+        # A tracked coin is "untracked" too when someone added to our position;
+        # adopting it would track it twice.
+        coins = (
+            self.state.untracked_coins
+            - self.state.reconciliation_ignored
+            - {p.coin for p in self.state.positions}
+        )
+        unknown = [
+            {
                 "coin": coin,
-                "side": "long" if szi > 0 else "short",
-                "size": abs(szi),
-                "entry_price": float(pos.get("entryPx", 0)),
-                "current_price": self.state.prices.get(coin, 0),
-            })
-
+                "side": "long" if live[coin]["szi"] > 0 else "short",
+                "size": abs(live[coin]["szi"]),
+                "entry_price": live[coin]["entry_px"],
+                "current_price": prices.get(coin, 0),
+            }
+            for coin in sorted(coins & live.keys())
+        ]
+        self._reconcile_pending = False
         if not unknown:
             self.state.add_log("[RECONCILE] Clean start — no untracked positions.")
+            self._clear_reconcile_flag()
             return
 
         self.state.add_log(
@@ -933,117 +1164,137 @@ class HyperAgentApp(App):
             + ", ".join(p["coin"] for p in unknown)
         )
 
-        # Push the modal from the main thread — Textual requires widget
-        # mutations on the main thread. call_from_thread schedules the
-        # push_screen call + callback wiring there.
-        def _push_modal():
-            self.push_screen(
-                ReconcileModal(unknown),
-                lambda actions: self._apply_reconcile_actions(actions, unknown),
-            )
+        # On the UI thread, but without waiting for it: this worker also has to
+        # keep settling entries and syncing.
+        self.call_later(lambda: self.push_screen(
+            ReconcileModal(unknown),
+            lambda actions: self._apply_reconcile_actions(actions, unknown),
+        ))
 
-        self.call_from_thread(_push_modal)
+    def _clear_reconcile_flag(self) -> None:
+        """Set HL_RECONCILE_ON_BOOT=0 so the next boot doesn't ask again."""
+        path = config.ENV_FILE_PATH
+        if path is None or not path.is_file():
+            return
+        try:
+            save_config({"HL_RECONCILE_ON_BOOT": "0"}, path)
+        except OSError as exc:
+            logger.warning("Could not clear reconcile flag: %s", exc)
 
+    @work(thread=True, group="reconcile")
     def _apply_reconcile_actions(
         self, actions: Optional[Dict[str, str]], positions: List[Dict]
     ) -> None:
         """Process the reconcile modal's verdict.
 
+        A worker thread, because the modal callback runs on the UI event loop
+        where asyncio.run() is an error.
+
         actions: {coin -> 'adopt' | 'ignore' | 'close'} or None on dismiss
-        positions: the same list we passed into the modal, for size/entry lookup
+        positions: the same list we passed into the modal
         """
-        if not actions:
-            # User dismissed — treat all as Ignore (safest).
-            actions = {p["coin"]: "ignore" for p in positions}
+        # Dismissed: treat all as Ignore (safest).
+        actions = actions or {p["coin"]: "ignore" for p in positions}
+        ignored = {c for c, a in actions.items() if a == "ignore"}
+        if ignored:
+            with self.state._lock:
+                self.state.reconciliation_ignored |= ignored
+            self.state.add_log(
+                f"[RECONCILE] Ignoring {', '.join(sorted(ignored))} — "
+                "not traded this session"
+            )
 
-        # Build a map for O(1) lookup of the original position details
-        pos_by_coin = {p["coin"]: p for p in positions}
+        try:
+            with self._order_lock:
+                # The modal may have been open for a while: act on live data.
+                live = asyncio.run(self.client.get_open_positions())
+                prices = asyncio.run(self.client.get_exchange_prices())
+                for coin, action in actions.items():
+                    if action == "ignore":
+                        continue
+                    if coin not in live:
+                        self.state.add_log(f"[RECONCILE] {coin} is already closed")
+                    elif action == "adopt":
+                        self._adopt_position(coin, live[coin], prices.get(coin, 0))
+                    elif action == "close":
+                        self._close_untracked(coin, abs(live[coin]["szi"]))
+                self._sync_positions()
+        except Exception as exc:
+            self._reconcile_pending = True
+            self.state.add_log(f"[RECONCILE] ERROR: {exc} — will ask again")
+            logger.exception("Reconcile failed")
+            return
 
-        for coin, action in actions.items():
-            pos = pos_by_coin.get(coin)
-            if pos is None:
-                continue
-            try:
-                if action == "ignore":
-                    with self.state._lock:
-                        self.state.reconciliation_ignored.add(coin)
-                    self.state.add_log(f"[RECONCILE] Ignoring {coin} — strategies will skip this coin this session")
-                elif action == "adopt":
-                    self._adopt_position(pos)
-                elif action == "close":
-                    self._close_untracked(coin)
-            except Exception as exc:
-                self.state.add_log(f"[RECONCILE] ERROR on {coin} ({action}): {exc}")
-                logger.exception("Reconcile action failed for %s", coin)
-
+        self._clear_reconcile_flag()
         self.state.add_log(
             "[RECONCILE] Done. Click 'Start Strategy' when ready."
         )
 
-    def _adopt_position(self, pos: Dict) -> None:
-        """Build an ActivePosition from reconciliation data and track it."""
-        coin = pos["coin"]
-        side = pos["side"]
-        size = pos["size"]
-        entry_price = pos["entry_price"]
-        current_price = self.state.prices.get(coin, entry_price)
+    def _adopt_position(self, coin: str, live: Dict, price: float) -> None:
+        """Track an exchange position we didn't open, with native stops."""
+        if price <= 0:
+            self.state.add_log(f"[RECONCILE] ERROR: no price for {coin}, not adopted")
+            return
+        is_long = live["szi"] > 0
+        entry_price = live["entry_px"]
 
         # Synthesize a minimal Signal — we don't know the original strategy,
         # so tag it 'adopted' so attribution keeps it separate.
         adopted_signal = Signal(
             coin=coin,
-            direction=side.upper(),
+            direction="LONG" if is_long else "SHORT",
             strategy="adopted",
             score=0.0,
             confidence="MEDIUM",
             reason="Adopted at startup via reconciliation",
         )
 
-        # Use global default trailing stop — we lost the original strategy
-        # context, and these are the safest blanket defaults.
-        trail_pct = config.TRAILING_STOP_PCT
-        if side == "long":
-            trail_price = current_price * (1 - trail_pct)
-            sl_price = entry_price * (1 - config.INITIAL_STOP_PCT)
-            tp_price = entry_price * (1 + config.TAKE_PROFIT_PCT)
+        # Global defaults: the original strategy context is lost. The price may
+        # already be past a stop or target measured from the entry; measure from
+        # the current price then, or adopting would close the position at once.
+        low, high = min(entry_price, price), max(entry_price, price)
+        if is_long:
+            sl_price = low * (1 - config.INITIAL_STOP_PCT)
+            tp_price = high * (1 + config.TAKE_PROFIT_PCT)
+            trail_price = price * (1 - config.TRAILING_STOP_PCT)
         else:
-            trail_price = current_price * (1 + trail_pct)
-            sl_price = entry_price * (1 + config.INITIAL_STOP_PCT)
-            tp_price = entry_price * (1 - config.TAKE_PROFIT_PCT)
+            sl_price = high * (1 + config.INITIAL_STOP_PCT)
+            tp_price = low * (1 - config.TAKE_PROFIT_PCT)
+            trail_price = price * (1 + config.TRAILING_STOP_PCT)
 
         position = ActivePosition(
             coin=coin,
-            side=side,
+            side="long" if is_long else "short",
             entry_price=entry_price,
-            current_price=current_price,
-            size=size,
+            current_price=price,
+            size=abs(live["szi"]),
             stop_loss_price=sl_price,
             take_profit_price=tp_price,
             trailing_stop_price=trail_price,
-            high_water_mark=current_price,
+            high_water_mark=price,
             signal=adopted_signal,
-            entry_time=time.time(),
-            pair_id=None,
+            entry_time=time.time() - (self.client.clock_offset or 0.0),
         )
+        if self._track_and_protect(position):
+            self.state.add_log(
+                f"[RECONCILE] Adopted {coin} {position.side.upper()} "
+                f"size={position.size} entry=${entry_price:,.6g} "
+                f"stop=${sl_price:,.6g} trail=${trail_price:,.6g}"
+            )
 
-        with self.state._lock:
-            self.state.positions.append(position)
-
-        self.state.add_log(
-            f"[RECONCILE] Adopted {coin} {side.upper()} size={size} "
-            f"entry=${entry_price:,.2f} trail=${trail_price:,.2f}"
-        )
-
-    def _close_untracked(self, coin: str) -> None:
+    def _close_untracked(self, coin: str, size: float) -> None:
         """Market-close an untracked HL position. No TradeRecord — we don't
         know the original strategy context, so attribution would be wrong."""
         try:
             result = asyncio.run(self.client.close_position(coin))
-            if result.success:
+            if result.success or result.already_flat:
                 self.state.add_log(
-                    f"[RECONCILE] Closed {coin} @ ${result.executed_price:,.2f}"
+                    f"[RECONCILE] Closed {coin} size={result.executed_size} "
+                    f"@ ${result.executed_price:,.6g}"
                 )
-                asyncio.run(self.client.cancel_all_orders(coin))
+                # Whatever may still be open keeps its stops.
+                if result.executed_size >= size - 1e-9:
+                    asyncio.run(self.client.cancel_all_orders(coin))
             else:
                 self.state.add_log(
                     f"[RECONCILE] Close failed for {coin}: {result.error_message}"
@@ -1051,153 +1302,6 @@ class HyperAgentApp(App):
         except Exception as exc:
             self.state.add_log(f"[RECONCILE] Close error for {coin}: {exc}")
             logger.exception("Reconcile close failed for %s", coin)
-
-    @work(exclusive=True, thread=True, group="equity")
-    def run_equity_tracker(self):
-        """Snapshot total equity every 30s to feed the Analytics equity curve.
-
-        Equity = account_value (HL-reported) + unrealized on open positions
-                                             + realized PnL since boot
-
-        The realized-since-boot term is what makes the curve useful on an
-        EMPTY testnet wallet. account_value might be $0, but if the user
-        opens a position and it ticks up $0.50, we want to see the curve
-        go up — not stay flat at zero because of the "wait for funds" gate.
-
-        Samples are TAKEN regardless of account_value — an empty-wallet
-        user running paper-style testnet trades is a legitimate mode and
-        needs feedback too.
-
-        First sample fires quickly (5s after boot) so the Analytics tab
-        has something to show within seconds of first opening.
-        """
-        self.state.add_log("[EQUITY] Equity tracker started (30s cadence)")
-        # Short warmup — just enough for the first price_feed tick.
-        time.sleep(5)
-
-        while not self._shutting_down:
-            try:
-                unrealized = sum(p.unrealized_pnl for p in self.state.positions)
-                # daily_pnl is the running total of realized trade PnL
-                # since the app started (reset on restart). Including it
-                # keeps the curve connected when positions close.
-                equity = (
-                    self.state.account_value
-                    + unrealized
-                    + self.state.daily_pnl
-                )
-                self.state.equity_history.append((time.time(), equity))
-            except Exception as exc:
-                # Diagnostic feed — must never crash the app.
-                logger.exception("Equity tracker error: %s", exc)
-
-            # 30s cadence (was 60s) — twice as responsive, still cheap.
-            # With maxlen=2880 snapshots that's 24h of history, which is
-            # plenty for intraday analysis.
-            self._interruptible_sleep(30)
-
-    @work(exclusive=True, thread=True, group="liquidations")
-    def run_liquidation_poller(self):
-        """Poll HypeDexer for liquidation events every HYPEDEXER_POLL_INTERVAL seconds.
-
-        Populates state.liquidation_stats with per-coin rolling stats used by
-        the LiquidationCascadeV2Strategy. Runs regardless of active strategy so
-        users can switch to cascade v2 at any time with data already primed.
-        """
-        if not config.HYPEDEXER_API_KEY:
-            self.state.add_log(
-                "[LIQ] HYPEDEXER_API_KEY not set — cascade v2 strategy disabled"
-            )
-            return
-
-        self.state.add_log("[LIQ] Liquidation poller started (HypeDexer)")
-        time.sleep(5)  # Let price feed warm up first
-
-        stats_log_counter = 0
-        auth_alerted = False   # log HYPEDEXER auth failure at most once
-        quota_alerted = False  # log HYPEDEXER quota exhaustion at most once
-        while not self._shutting_down:
-            try:
-                stats = asyncio.run(
-                    self.liq_aggregator.poll(config.MONITORED_ASSETS)
-                )
-                self.state.liquidation_stats = stats
-                self.state.liquidation_stats_updated = time.time()
-
-                # Surface HypeDexer auth failure exactly once per auth-state
-                # transition. Clears when auth recovers.
-                if self.hypedexer.auth_failed and not auth_alerted:
-                    self.state.add_log(
-                        "[LIQ] HYPEDEXER_API_KEY rejected (401) — cascade v2 "
-                        "running without fresh data. Run `hyperagent setup`."
-                    )
-                    auth_alerted = True
-                elif not self.hypedexer.auth_failed:
-                    auth_alerted = False
-
-                # Same pattern for monthly-quota exhaustion. Distinct from
-                # auth_failed: the key is valid but the plan's credit budget
-                # is used up. Retrying won't help until billing resets or
-                # the user upgrades — so we tell them that, not "check your
-                # key". At 30s polls, free tier (5k credits/mo) exhausts in
-                # ~35 hours, so this path is the most likely failure mode
-                # for free-tier users running HyperAgent continuously.
-                if self.hypedexer.quota_exhausted and not quota_alerted:
-                    self.state.add_log(
-                        "[LIQ] HypeDexer monthly quota exhausted — cascade v2 "
-                        "disabled until billing resets. Upgrade your plan or "
-                        "increase HYPEDEXER_POLL_INTERVAL to stretch credits."
-                    )
-                    quota_alerted = True
-                elif not self.hypedexer.quota_exhausted:
-                    quota_alerted = False
-
-                # Log significant cascades only (to keep noise down)
-                for coin, s in stats.items():
-                    if s.dominant_side and s.imbalance_ratio >= 2.0:
-                        dominant_usd = (
-                            s.hour_long_usd
-                            if s.dominant_side == "Long"
-                            else s.hour_short_usd
-                        )
-                        if dominant_usd >= s.threshold_usd() * 0.5:
-                            # Close to / above threshold — worth logging
-                            self.state.add_log(
-                                f"[LIQ] {coin} {s.dominant_side}-dominant: "
-                                f"${dominant_usd/1e6:.1f}M "
-                                f"({s.imbalance_ratio:.1f}x imb, "
-                                f"{s.acceleration:.1f}x accel)"
-                            )
-
-                # Fetch 24h summary every ~5 polls (every ~2.5 min)
-                stats_log_counter += 1
-                if stats_log_counter >= 5:
-                    stats_log_counter = 0
-                    summary = asyncio.run(
-                        self.hypedexer.get_liquidation_stats(days=1)
-                    )
-                    if summary:
-                        self.state.liquidation_24h_summary = summary
-                        self.state.add_log(
-                            f"[LIQ] 24h: {summary.get('number_liquidation', 0)} events, "
-                            f"${summary.get('amount_liquidated_usd', 0)/1e6:.1f}M "
-                            f"({summary.get('number_long_liquidated', 0)}L/"
-                            f"{summary.get('number_short_liquidated', 0)}S)"
-                        )
-
-            except Exception as exc:
-                self.state.add_log(f"[LIQ] Error: {str(exc)[:100]}")
-                logger.exception("Liquidation poller error")
-
-            self._interruptible_sleep(config.HYPEDEXER_POLL_INTERVAL)
-
-    def _flash_stop_loss(self):
-        """Called from worker thread to flash the positions panel."""
-        try:
-            dashboard = self.query_one(DashboardScreen)
-            dashboard.flash_stop_loss()
-        except Exception:
-            pass
 
     # ------------------------------------------------------------------
     # Handle messages from child screens
@@ -1291,13 +1395,6 @@ class HyperAgentApp(App):
             # badge is cosmetic, never fatal.
             pass
 
-    def on_strategy_config_screen_ai_toggled(
-        self, event: StrategyConfigScreen.AIToggled
-    ):
-        """React to AI toggle from strategy screen."""
-        status = "ENABLED" if event.enabled else "DISABLED"
-        self.state.add_log(f"[AI] AI assistant {status} (from config)")
-
 
 # ----------------------------------------------------------------------
 # Entry point
@@ -1321,20 +1418,20 @@ def _config_is_complete() -> bool:
 
 
 def _run_setup_flow(force: bool = False) -> None:
-    """Launch the CLI wizard. Writes ~/.config/hyperagent/.env on success.
+    """Launch the CLI wizard. Writes the active .env file on success.
 
     force=True → always run (used by `hyperagent setup`), pre-filling with
     existing values.
     force=False → run only when config is incomplete.
     """
     from hyperagent.onboarding.wizard import (
-        run_wizard, save_config, load_existing, default_config_path,
+        run_wizard, load_existing, active_config_path,
     )
 
     if not force and _config_is_complete():
         return
 
-    existing_path = default_config_path()
+    existing_path = active_config_path()
     existing = load_existing(existing_path) if force else {}
 
     try:
@@ -1362,9 +1459,24 @@ def main() -> None:
     """Console-script entry point (`hyperagent` command)."""
     import sys
 
+    # Held until the process ends. Before the wizard, which edits the
+    # configuration a running instance uses.
+    instance_lock = lock_state()
+    if instance_lock is None:
+        print(
+            f"HyperAgent is already running with {state_path()}.\n"
+            "Two instances would trade the same account and overwrite each "
+            "other's state. Quit the other one first."
+        )
+        raise SystemExit(1)
+
+    # To a file: log lines on stderr would be drawn over the TUI.
+    log_path = state_path().with_name("hyperagent.log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[RotatingFileHandler(log_path, maxBytes=5_000_000, backupCount=1)],
     )
 
     # Subcommand dispatch (bare-bones — one subcommand, no argparse needed).
@@ -1389,7 +1501,22 @@ def main() -> None:
         raise SystemExit(1)
 
     app = HyperAgentApp()
-    app.run()
+    try:
+        app.run()  # returns after the worker threads have finished
+    finally:
+        app._persist()
+        if app.state.positions:
+            print(
+                "HyperAgent stopped with open positions: "
+                + ", ".join(f"{p.coin} {p.side}" for p in app.state.positions)
+                + "\nTrailing stops and strategy exits are OFF. Only the native "
+                "stop orders on the exchange protect them until you restart."
+            )
+        for entry in app.state.pending_entries:
+            print(
+                f"WARNING: the outcome of the {entry.signal.coin} entry order is unknown. "
+                "If it filled, that position has NO stop until you restart."
+            )
 
 
 if __name__ == "__main__":

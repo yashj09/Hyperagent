@@ -1,84 +1,44 @@
 """
 Market price ticker widget.
 
-Displays current prices for monitored assets in a horizontal bar with
-colored percentage changes (green for positive, red for negative).
+Displays current prices for monitored assets with the change since the
+first price seen in this session.
 """
 
 from textual.widgets import Static
 from rich.text import Text
 
 from hyperagent import config
+from hyperagent.tui.render import fmt_price
 
 
 class MarketTicker(Static):
-    """Horizontal bar showing live prices: BTC $84,532 (+0.3%) | ETH ..."""
+    """Live prices: BTC $84,532 (+0.3%) | ETH ..."""
 
     def __init__(self, **kwargs):
         super().__init__(" MARKETS  Connecting...", id="market-panel", **kwargs)
-        self._prices: dict = {}
-        self._prev_prices: dict = {}
+        self._session_start: dict = {}
 
-    def update_prices(self, prices: dict, prev_prices: dict | None = None):
-        """
-        Update the ticker with new prices.
-
-        Parameters
-        ----------
-        prices : dict
-            {coin: float} current prices.
-        prev_prices : dict, optional
-            {coin: float} previous prices for calculating % change.
-        """
-        if prev_prices is not None:
-            self._prev_prices = prev_prices
-        elif self._prices:
-            self._prev_prices = self._prices.copy()
-        self._prices = prices
-        self._render_ticker()
-
-    def _render_ticker(self):
-        """Build the rich Text and update the widget content."""
+    def update_prices(self, prices: dict):
+        """Render `prices` ({coin: float})."""
         output = Text()
         output.append(" MARKETS ", style="bold cyan on #161b22")
-        output.append("  ")
+        output.append(" change since app start:  ", style="dim")
 
-        first = True
-        for coin in config.MONITORED_ASSETS:
-            price = self._prices.get(coin)
-            if price is None:
-                continue
-
-            if not first:
+        shown = [(c, prices[c]) for c in config.MONITORED_ASSETS if prices.get(c)]
+        for i, (coin, price) in enumerate(shown):
+            if i:
                 output.append(" | ", style="dim")
-            first = False
-
-            prev = self._prev_prices.get(coin, price)
-            if prev > 0:
-                pct_change = ((price - prev) / prev) * 100
-            else:
-                pct_change = 0.0
-
-            # Format the price string based on magnitude
-            if price >= 10_000:
-                price_str = f"${price:,.0f}"
-            elif price >= 100:
-                price_str = f"${price:,.2f}"
-            elif price >= 1:
-                price_str = f"${price:,.3f}"
-            else:
-                price_str = f"${price:,.5f}"
-
+            start = self._session_start.setdefault(coin, price)
+            pct_change = (price - start) / start * 100
             output.append(f"{coin} ", style="bold white")
-            output.append(price_str, style="white")
-            output.append(" ")
+            output.append(f"{fmt_price(price)} ", style="white")
+            output.append(
+                f"({pct_change:+.2f}%)",
+                style="bold #3fb950" if pct_change >= 0 else "bold #f85149",
+            )
 
-            if pct_change >= 0:
-                output.append(f"(+{pct_change:.1f}%)", style="bold #3fb950")
-            else:
-                output.append(f"({pct_change:.1f}%)", style="bold #f85149")
-
-        if not self._prices:
+        if not shown:
             output.append("Waiting for price data...", style="dim italic")
 
         self.update(output)

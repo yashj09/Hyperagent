@@ -1,23 +1,24 @@
 """
 Regime detector — classifies each asset as trending, ranging, or squeeze.
 
-Uses ADX(14) on 4h candles for trend detection and Bollinger Band width
-percentile for squeeze detection. Also computes ATR(14) for dynamic
-position sizing and stop placement.
+Uses ADX(14) on closed 4h candles for trend detection and Bollinger Band
+width percentile for squeeze detection. Also computes ATR(14) for dynamic
+position sizing. "unknown" means no usable data: regime-gated strategies must
+not enter on it.
 
 Updated every REGIME_UPDATE_INTERVAL seconds (default 5 min).
 """
 
 import asyncio
 import logging
-import time
-from typing import Dict, Tuple
+from typing import Tuple
 
 import pandas as pd
 import ta
 from hyperliquid.info import Info
 
 from hyperagent import config
+from hyperagent.core.candle_cache import CandleCache
 from hyperagent.core.state import AgentState
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,7 @@ class RegimeDetector:
 
     def __init__(self, mainnet_info: Info, candle_cache=None):
         self.info = mainnet_info
-        self.candle_cache = candle_cache
+        self.candle_cache = candle_cache or CandleCache(mainnet_info)
 
     async def update(self, state: AgentState) -> None:
         for coin in config.MONITORED_ASSETS:
@@ -38,10 +39,13 @@ class RegimeDetector:
                     state.atr[coin] = atr_value
                 await asyncio.sleep(0.2)  # Stagger to avoid burst rate limit
             except Exception as e:
-                logger.debug(f"Regime detection failed for {coin}: {e}")
+                logger.warning(f"Regime detection failed for {coin}: {e}")
+                state.regime[coin] = "unknown"
 
     async def _classify(self, coin: str) -> Tuple[str, float]:
-        candles = await self._fetch_candles(coin)
+        candles = await self.candle_cache.get(
+            coin, config.TREND_CANDLE_INTERVAL, config.TREND_CANDLE_COUNT
+        )
         if not candles or len(candles) < 30:
             return "unknown", 0.0
 
@@ -56,8 +60,10 @@ class RegimeDetector:
         atr_val = atr_ind.average_true_range().iloc[-1]
 
         bb = ta.volatility.BollingerBands(close, window=20, window_dev=2)
-        bb_width = bb.bollinger_wband()
+        bb_width = bb.bollinger_wband().dropna()
         current_bbw = bb_width.iloc[-1]
+        if any(pd.isna(v) for v in (adx_val, atr_val, current_bbw)):
+            return "unknown", 0.0
         bbw_percentile = (bb_width < current_bbw).sum() / len(bb_width) * 100
 
         if bbw_percentile < 20:
@@ -70,23 +76,3 @@ class RegimeDetector:
             regime = "transitioning"
 
         return regime, float(atr_val)
-
-    async def _fetch_candles(self, coin: str) -> list:
-        if self.candle_cache:
-            return await self.candle_cache.get(
-                coin, config.TREND_CANDLE_INTERVAL, config.TREND_CANDLE_COUNT
-            )
-        try:
-            end_time = int(time.time() * 1000)
-            start_time = end_time - (config.TREND_CANDLE_COUNT * 4 * 60 * 60 * 1000)
-            candles = await asyncio.to_thread(
-                self.info.candles_snapshot,
-                coin,
-                config.TREND_CANDLE_INTERVAL,
-                start_time,
-                end_time,
-            )
-            return candles or []
-        except Exception as e:
-            logger.debug(f"Failed to fetch 4h candles for {coin}: {e}")
-            return []

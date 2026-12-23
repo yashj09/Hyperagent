@@ -1,30 +1,54 @@
 """
 Liquidation data aggregator.
 
-Polls HypeDexer for recent liquidation events, then maintains rolling
+Polls a LiquidationSource for recent liquidation events, then maintains rolling
 per-coin / per-direction statistics used by the Liquidation Cascade v2
 strategy.
 
 Key computed metrics (per coin):
-  - hour_long_usd       Total USD value of LONG positions liquidated in last hour
-  - hour_short_usd      Total USD value of SHORT positions liquidated in last hour
+("hour" means the configured CASCADE_V2_WINDOW_MINUTES, 60 by default)
+  - hour_long_usd       Total USD value of LONG positions liquidated in the window
+  - hour_short_usd      Total USD value of SHORT positions liquidated in the window
   - recent_15m_usd      USD value liquidated in last 15 minutes (acceleration)
   - dominant_side       "Long", "Short", or None (which side is getting washed out)
   - imbalance_ratio     hour_long_usd / hour_short_usd (or inverse)
-  - acceleration        recent_15m_usd / (hour_total / 4)
+  - acceleration        recent_15m_usd / average 15 minutes of the window
   - last_event_time_ms  Newest event timestamp (for staleness check)
 """
 
 import logging
 import time
-from collections import deque
-from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Protocol
 
 from hyperagent import config
-from hyperagent.core.hypedexer_client import HypeDexerClient, LiquidationEvent
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class LiquidationEvent:
+    """One liquidation, normalised across data providers."""
+
+    coin: str
+    time_ms: int
+    notional_total: float  # USD value of the liquidation
+    liq_dir: str           # "Long" (long position liquidated) or "Short"
+
+
+class LiquidationSource(Protocol):
+    """What a data provider must implement to power the cascade strategy.
+
+    Return every event since start_time_ms, up to `limit`, in any order. If the
+    provider caps responses below `limit`, page through them internally.
+
+    Raise on failure. Never return [] for an outage: the aggregator would
+    treat it as "no liquidations" and skip that time range for good.
+    """
+
+    async def get_recent_liquidations(
+        self, *, min_notional_usd: float, limit: int, start_time_ms: int
+    ) -> List[LiquidationEvent]: ...
 
 
 @dataclass
@@ -50,71 +74,72 @@ class CoinLiquidationStats:
         return config.CASCADE_V2_THRESHOLD_DEFAULT_USD
 
 
+# Each poll re-reads this much of the previous range: providers index late.
+_OVERLAP_MS = 2 * 60 * 1000
+# How often to double the limit of a truncated request before giving up.
+_MAX_LIMIT_DOUBLINGS = 5
+
+
 class LiquidationAggregator:
     """
-    Pulls liquidation events from HypeDexer and maintains rolling stats.
+    Pulls liquidation events from a source and maintains rolling stats.
 
-    Stores raw events in a deque (keyed by coin), trimming events older
-    than CASCADE_V2_WINDOW_MINUTES on each poll. This is O(events) per poll
-    which is fine given we're talking hundreds not millions.
+    A successful poll replaces everything stored since its start time, so
+    re-read events are never counted twice. Event order does not matter.
     """
 
-    def __init__(self, client: HypeDexerClient):
+    def __init__(self, client: LiquidationSource):
         self.client = client
-        # Per-coin deque of (time_ms, LiquidationEvent)
-        self._events: Dict[str, Deque[LiquidationEvent]] = {}
+        self._events: List[LiquidationEvent] = []
+        # We hold complete data for this range.
+        self._covered_from_ms: int = 0
         self._last_poll_time_ms: int = 0
 
     async def poll(self, monitored_assets: List[str]) -> Dict[str, CoinLiquidationStats]:
         """
         Fetch new liquidation events and return updated stats per coin.
 
-        Called every config.HYPEDEXER_POLL_INTERVAL seconds from the app.
+        Called periodically by whichever worker owns the source.
         Returns a dict keyed by coin name with latest CoinLiquidationStats.
+        Raises if the source fails; the next poll then covers the same range.
         """
         now_ms = int(time.time() * 1000)
         window_start_ms = now_ms - (config.CASCADE_V2_WINDOW_MINUTES * 60 * 1000)
 
-        # Fetch events since last poll (or since window start on first run).
-        # Use the max of the two to avoid re-fetching the entire window each time.
-        since_ms = max(window_start_ms, self._last_poll_time_ms)
+        # First poll, or the user widened the window: read all of it.
+        if not self._last_poll_time_ms or window_start_ms < self._covered_from_ms:
+            since_ms = window_start_ms
+        else:
+            since_ms = max(window_start_ms, self._last_poll_time_ms - _OVERLAP_MS)
 
-        events = await self.client.get_recent_liquidations(
-            min_notional_usd=config.CASCADE_V2_MIN_EVENT_USD,
-            limit=config.CASCADE_V2_FETCH_LIMIT,
-            start_time_ms=since_ms if self._last_poll_time_ms > 0 else None,
-        )
+        events = await self._fetch_since(since_ms)
 
+        self._events = [
+            ev for ev in self._events if window_start_ms <= ev.time_ms < since_ms
+        ] + [ev for ev in events if ev.time_ms >= since_ms]
+        self._covered_from_ms = window_start_ms
         self._last_poll_time_ms = now_ms
 
-        # Ingest: filter to monitored assets only and append to per-coin deques
-        monitored_set = set(monitored_assets)
-        for ev in events:
-            if ev.coin not in monitored_set:
-                continue
-            if ev.coin not in self._events:
-                self._events[ev.coin] = deque()
-            self._events[ev.coin].append(ev)
+        return {coin: self._compute_stats(coin, now_ms) for coin in monitored_assets}
 
-        # Compute stats for each coin (including those with no new events)
-        stats: Dict[str, CoinLiquidationStats] = {}
-        for coin in monitored_assets:
-            stats[coin] = self._compute_stats(coin, now_ms, window_start_ms)
+    async def _fetch_since(self, since_ms: int) -> List[LiquidationEvent]:
+        """All events since `since_ms`. A full response may be truncated, and
+        a partial window would distort the long/short balance."""
+        limit = config.CASCADE_V2_FETCH_LIMIT
+        for _ in range(_MAX_LIMIT_DOUBLINGS + 1):
+            events = await self.client.get_recent_liquidations(
+                min_notional_usd=config.CASCADE_V2_MIN_EVENT_USD,
+                limit=limit,
+                start_time_ms=since_ms,
+            )
+            if len(events) < limit:
+                return events
+            limit *= 2
+        raise RuntimeError(f"Liquidation feed still truncated at {len(events)} events")
 
-        return stats
-
-    def _compute_stats(
-        self, coin: str, now_ms: int, window_start_ms: int
-    ) -> CoinLiquidationStats:
-        """Compute rolling stats for one coin by iterating its event deque."""
-        events = self._events.get(coin)
-        if not events:
-            return CoinLiquidationStats(coin=coin)
-
-        # Trim stale events from the left (oldest) to keep the window bounded
-        while events and events[0].time_ms < window_start_ms:
-            events.popleft()
-
+    def _compute_stats(self, coin: str, now_ms: int) -> CoinLiquidationStats:
+        """Compute rolling stats for one coin."""
+        events = [ev for ev in self._events if ev.coin == coin]
         if not events:
             return CoinLiquidationStats(coin=coin)
 
@@ -161,9 +186,9 @@ class LiquidationAggregator:
             imbalance = 1.0
             recent_dominant = 0.0
 
-        # Acceleration: recent-15min vs hourly average (hour/4 quarters)
+        # Acceleration: recent-15min vs the window's average 15 minutes
         hour_total = hour_long + hour_short
-        quarter_avg = hour_total / 4.0 if hour_total > 0 else 1.0
+        quarter_avg = hour_total * 15 / config.CASCADE_V2_WINDOW_MINUTES
         acceleration = recent_dominant / quarter_avg if quarter_avg > 0 else 0.0
 
         return CoinLiquidationStats(

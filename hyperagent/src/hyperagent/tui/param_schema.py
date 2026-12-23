@@ -21,11 +21,10 @@ in config.py) with no round-trip between them.
 Kinds and their semantics:
   int              plain int
   float            plain float
-  pct              float stored as decimal (0.025), displayed/edited as "2.5%"
+  pct              float stored as decimal (0.025), displayed AND typed as a
+                   percent: "2.5" and "2.5%" both mean 2.5%
   usd              float dollar amount, displayed as "$200"
-  usd_millions     float dollar amount, displayed as "$5.0M", editable as 5 or 5M
   seconds          int seconds, displayed as "30s"
-  minutes          int minutes, displayed as "60 min"
   ratio            float multiplier, displayed as "3.0x"
 
 Why not reach for Pydantic? Pydantic is overkill for a 60-row config UI.
@@ -36,8 +35,9 @@ and lets the formatter string be customized per-row when we need to.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 
 # ---------------------------------------------------------------------------
@@ -84,20 +84,11 @@ def _format(kind: str, v: Any) -> str:
     if kind == "float":
         return f"{float(v):g}"
     if kind == "pct":
-        return f"{float(v) * 100:.3g}%"
+        return f"{float(v) * 100:.6g}%"
     if kind == "usd":
-        return f"${float(v):,.0f}"
-    if kind == "usd_millions":
-        amt = float(v)
-        if amt >= 1_000_000:
-            return f"${amt / 1_000_000:.2f}M"
-        if amt >= 1_000:
-            return f"${amt / 1_000:.1f}K"
-        return f"${amt:,.0f}"
+        return f"${float(v):,.2f}".removesuffix(".00")
     if kind == "seconds":
         return f"{int(v)}s"
-    if kind == "minutes":
-        return f"{int(v)} min"
     if kind == "ratio":
         return f"{float(v):g}x"
     return str(v)
@@ -141,15 +132,19 @@ def _parse(kind: str, text: str) -> Any:
     """Parse `text` back to the kind's canonical Python type.
 
     Accepts values with or without units suffix, so users can type
-    "3" or "3.0x" for a ratio, "5%" or "0.05" for pct, "5M" or
-    "5000000" for usd_millions.
+    "3" or "3.0x" for a ratio, "0.5" or "0.5%" for pct (always a percent).
 
     Always raises ValueError on bad input — never TypeError, OverflowError,
     or lets NaN/inf through. The modal's validator relies on this guarantee.
     """
     if text is None:
         raise ValueError("empty input")
-    s = text.strip().replace(",", "").replace("$", "").replace(" ", "")
+    s = text.strip().replace("$", "").replace(" ", "")
+    # Only thousands separators: reading a decimal comma ("0,5") as 5 would be
+    # a silent 10x error on a risk limit.
+    if "," in s and not re.match(r"[1-9]\d{0,2}(,\d{3})+(?![\d,])", s):
+        raise ValueError("use '.' for decimals")
+    s = s.replace(",", "")
     if not s:
         raise ValueError("empty input")
 
@@ -158,31 +153,11 @@ def _parse(kind: str, text: str) -> Any:
     if kind == "float":
         return _safe_float(s)
     if kind == "pct":
-        # Accept "2.5%" or "0.025" — if user includes %, divide.
-        if s.endswith("%"):
-            return _safe_float(s[:-1]) / 100.0
-        # Heuristic: bare number >= 1 is probably "2.5" meaning 2.5%;
-        # smaller numbers treated as already-decimal.
-        val = _safe_float(s)
-        return val / 100.0 if val >= 1.0 else val
+        return _safe_float(s.removesuffix("%")) / 100.0
     if kind == "usd":
-        return _safe_float(s)
-    if kind == "usd_millions":
-        if s.lower().endswith("m"):
-            return _safe_float(s[:-1]) * 1_000_000
-        if s.lower().endswith("k"):
-            return _safe_float(s[:-1]) * 1_000
         return _safe_float(s)
     if kind == "seconds":
         if s.lower().endswith("s"):
-            s = s[:-1]
-        return _safe_int(s)
-    if kind == "minutes":
-        # Accept "60", "60m", "60min"
-        low = s.lower()
-        if low.endswith("min"):
-            s = s[:-3]
-        elif low.endswith("m"):
             s = s[:-1]
         return _safe_int(s)
     if kind == "ratio":
@@ -200,9 +175,9 @@ def _parse(kind: str, text: str) -> Any:
 TREND_FOLLOWER_SPECS: List[ParamSpec] = [
     ParamSpec("TREND_ADX_PERIOD", "ADX Period", "int", min=5, max=50,
               help="ADX lookback; 14 is the industry default."),
-    ParamSpec("TREND_ADX_THRESHOLD", "ADX Threshold", "int", min=15, max=50,
-              help="Min ADX to confirm a trend exists. 25 is standard."),
-    ParamSpec("TREND_ADX_EXIT", "ADX Exit", "int", min=10, max=40,
+    ParamSpec("TREND_ADX_THRESHOLD", "ADX Threshold", "int", min=10, max=45,
+              help="Min ADX to confirm a trend exists. Higher = fewer, stronger trends."),
+    ParamSpec("TREND_ADX_EXIT", "ADX Exit", "int", min=5, max=40,
               help="Exit trend trades when ADX drops below this."),
     ParamSpec("TREND_EMA_FAST", "EMA Fast", "int", min=5, max=100,
               help="Fast EMA period."),
@@ -211,11 +186,15 @@ TREND_FOLLOWER_SPECS: List[ParamSpec] = [
     ParamSpec("TREND_PULLBACK_ATR_MULT", "Pullback (ATR)", "ratio", min=0.1, max=3.0,
               help="Max pullback distance from EMA in ATR units. Tighter = stricter entry."),
     ParamSpec("TREND_STOP_ATR_MULT", "Stop (ATR)", "ratio", min=0.5, max=10.0,
-              help="Stop loss distance in ATR units. 3x is CTA standard."),
+              help="Hard stop distance in ATR units. When wider than Trail (ATR) the "
+                   "trail always exits first and this only sets the exchange backup stop "
+                   "(this x Native Stop Widen)."),
     ParamSpec("TREND_TP_ATR_MULT", "TP (ATR)", "ratio", min=1.0, max=20.0,
               help="Take profit distance in ATR units. Should exceed stop for positive R:R."),
     ParamSpec("TREND_TRAIL_ATR_MULT", "Trail (ATR)", "ratio", min=0.5, max=10.0,
-              help="Trailing stop distance in ATR units."),
+              help="Trailing stop distance in ATR units from the best price since "
+                   "entry. Active from entry, so it is the first stop unless Stop (ATR) "
+                   "is tighter."),
 ]
 
 MOMENTUM_SPECS: List[ParamSpec] = [
@@ -234,64 +213,46 @@ MOMENTUM_SPECS: List[ParamSpec] = [
     ParamSpec("MOMENTUM_ADX_GATE", "ADX Gate", "int", min=0, max=50,
               help="Min ADX to allow signals (filters choppy markets). 0 disables."),
     ParamSpec("MOMENTUM_VOTE_THRESHOLD", "Score Threshold", "int", min=30, max=100,
-              help="Weighted score (0-100) needed to trigger. 60 is default."),
+              help="Weighted score (0-100) needed to trigger."),
 ]
 
 FUNDING_SPECS: List[ParamSpec] = [
     ParamSpec("FUNDING_THRESHOLD", "Funding Threshold", "pct", min=0.00001, max=0.01,
-              help="Min funding rate per interval (hourly on HL). 0.03% = ~33% APR."),
+              help="Min |funding| per hour to enter. Hyperliquid pays hourly: "
+                   "APR = rate x 8760, so 0.01%/h is about 88% APR."),
     ParamSpec("FUNDING_HIGH_THRESHOLD", "High Threshold", "pct", min=0.00001, max=0.02,
               help="Funding rate for HIGH confidence signals."),
-    ParamSpec("FUNDING_SETTLEMENT_WINDOW", "Settlement Window", "seconds", min=60, max=7200,
+    ParamSpec("FUNDING_SETTLEMENT_WINDOW", "Settlement Window", "seconds", min=60, max=3600,
               help="Only enter within N seconds before the next hourly funding settlement."),
-    ParamSpec("FUNDING_PERSISTENCE_PERIODS", "Persistence Periods", "int", min=1, max=10,
-              help="Funding must stay elevated for N consecutive periods."),
     ParamSpec("FUNDING_NORMALIZATION_EXIT", "Normalization Exit", "pct", min=0.0, max=0.001,
               help="Close position when |funding| drops below this."),
     ParamSpec("FUNDING_POSITION_SIZE", "Position Size", "usd", min=25, max=1000,
-              help="Base USD size (dynamic sizing still applies)."),
+              help="Base USD size before scaling. Capped by Max Position Size."),
 ]
 
 BREAKOUT_SPECS: List[ParamSpec] = [
     ParamSpec("BREAKOUT_ATR_MULT", "ATR Multiplier", "ratio", min=0.5, max=5.0,
-              help="Breakout threshold = N * ATR(20) on 15m candles."),
+              help="A breakout candle must move at least N x ATR."),
     ParamSpec("BREAKOUT_SQUEEZE_BARS", "Squeeze Bars Min", "int", min=1, max=20,
               help="BB must be inside Keltner for at least this many bars."),
     ParamSpec("BREAKOUT_VOLUME_MULT", "Volume Multiplier", "ratio", min=1.0, max=5.0,
-              help="Breakout candle volume must exceed N * 20-period average."),
-    ParamSpec("BREAKOUT_LOOKBACK_CANDLES", "Lookback Candles", "int", min=10, max=200),
+              help="Breakout candle volume must be at least N x the recent average."),
+    ParamSpec("BREAKOUT_LOOKBACK_CANDLES", "Lookback Candles", "int", min=25, max=200),
 ]
 
 PAIRS_SPECS: List[ParamSpec] = [
     ParamSpec("PAIRS_ZSCORE_ENTRY", "Z-Score Entry", "float", min=1.0, max=5.0,
-              help="Open pair when |z-score| exceeds this. 2σ is standard."),
+              help="Open pair when |z-score| exceeds this many standard deviations."),
     ParamSpec("PAIRS_ZSCORE_EXIT", "Z-Score Exit", "float", min=-2.0, max=2.0,
               help="Close pair when z-score crosses this (mean reversion)."),
     ParamSpec("PAIRS_ZSCORE_STOP", "Z-Score Stop", "float", min=2.0, max=6.0,
               help="Stop out when spread blows out past this z-score."),
-    ParamSpec("PAIRS_LOOKBACK_HOURS", "Lookback Hours", "int", min=12, max=240),
-    ParamSpec("PAIRS_CANDLE_COUNT", "Candle Count", "int", min=24, max=500),
-    ParamSpec("PAIRS_MIN_CORRELATION", "Min Correlation", "float", min=0.0, max=1.0,
+    ParamSpec("PAIRS_LOOKBACK_HOURS", "Lookback Hours", "int", min=12, max=240,
+              help="Hours of prices behind the z-score. Short windows cap |z|, so the "
+                   "Z-Score Stop needs a long enough one."),
+    ParamSpec("PAIRS_MIN_CORRELATION", "Min Correlation", "float", min=0.3, max=1.0,
               help="Reject pair if rolling correlation drops below this."),
     ParamSpec("PAIRS_POSITION_SIZE_PER_LEG", "Size Per Leg", "usd", min=25, max=500),
-]
-
-CASCADE_V2_SPECS: List[ParamSpec] = [
-    ParamSpec("CASCADE_V2_WINDOW_MINUTES", "Window", "minutes", min=15, max=240,
-              help="Rolling window for liquidation aggregation."),
-    ParamSpec("CASCADE_V2_MIN_EVENT_USD", "Min Event Size", "usd", min=1_000, max=1_000_000,
-              help="Ignore liquidation events smaller than this."),
-    ParamSpec("CASCADE_V2_THRESHOLD_BTC_USD", "BTC Threshold", "usd_millions", min=500_000, max=50_000_000,
-              help="USD liquidated in one direction to trigger BTC cascade."),
-    ParamSpec("CASCADE_V2_THRESHOLD_ETH_USD", "ETH Threshold", "usd_millions", min=250_000, max=20_000_000),
-    ParamSpec("CASCADE_V2_THRESHOLD_DEFAULT_USD", "Default Threshold", "usd_millions", min=100_000, max=10_000_000,
-              help="Threshold for DOGE, SOL, XRP, SUI, AVAX, LINK."),
-    ParamSpec("CASCADE_V2_IMBALANCE_RATIO", "Imbalance Ratio", "ratio", min=1.5, max=10.0,
-              help="Dominant side must exceed subdominant by this factor."),
-    ParamSpec("CASCADE_V2_ACCELERATION_THRESHOLD", "Acceleration", "ratio", min=0.5, max=5.0,
-              help="Last 15min vs hourly-average ratio confirming cascade is ongoing."),
-    ParamSpec("HYPEDEXER_POLL_INTERVAL", "Poll Interval", "seconds", min=10, max=300,
-              help="How often to fetch fresh liquidation data from HypeDexer."),
 ]
 
 # Shared risk / infra parameters — appended to every strategy's view
@@ -304,16 +265,19 @@ RISK_SPECS: List[ParamSpec] = [
     ParamSpec("MAX_POSITION_SIZE_USD", "Max Position Size", "usd", min=50, max=2000),
     ParamSpec("MAX_LEVERAGE", "Max Leverage", "int", min=1, max=20),
     ParamSpec("MAX_CONCURRENT_POSITIONS", "Max Concurrent", "int", min=1, max=20),
-    ParamSpec("MAX_DAILY_LOSS_USD", "Max Daily Loss (abs)", "usd", min=10, max=10000),
-    ParamSpec("MAX_DAILY_LOSS_PCT", "Max Daily Loss (%)", "pct", min=0.005, max=0.25),
+    ParamSpec("MAX_DAILY_LOSS_USD", "Max Daily Loss (abs)", "usd", min=10, max=10000,
+              help="No new trades after losing this much today (UTC). The stricter "
+                   "of this and the percent limit applies."),
+    ParamSpec("MAX_DAILY_LOSS_PCT", "Max Daily Loss (%)", "pct", min=0.005, max=0.25,
+              help="Same limit as a percent of account value."),
     ParamSpec("MAX_TOTAL_EXPOSURE_MULT", "Max Exposure Mult", "ratio", min=1.0, max=10.0),
     ParamSpec("MAX_NET_DIRECTIONAL_POSITIONS", "Max Net Directional", "int", min=1, max=10),
     ParamSpec("TRADE_COOLDOWN_DEFAULT", "Trade Cooldown", "seconds", min=0, max=3600),
-    ParamSpec("NATIVE_STOP_WIDEN_MULT", "Native Stop Widen", "ratio", min=1.0, max=3.0),
+    ParamSpec("NATIVE_STOP_WIDEN_MULT", "Native Stop Widen", "ratio", min=1.0, max=3.0,
+              help="Exchange backup stop distance = hard stop distance x this."),
     ParamSpec("STRATEGY_SCORE_MIN", "Scout Score Floor", "int", min=20, max=80,
-              help="Lowest composite score at which any strategy emits a signal. "
-                   "Sub-55 signals still route through risk sizing (conv_scalar=score/75) "
-                   "so they auto-shrink; MIN_POSITION_SIZE_USD is the hard floor."),
+              help="Lowest score at which any strategy emits a signal. "
+                   "Size scales with score/75."),
 ]
 
 
@@ -323,7 +287,6 @@ STRATEGY_SPECS: Dict[str, List[ParamSpec]] = {
     "funding_carry": FUNDING_SPECS,
     "volatility_breakout": BREAKOUT_SPECS,
     "pairs_reversion": PAIRS_SPECS,
-    "liquidation_cascade_v2": CASCADE_V2_SPECS,
 }
 
 
@@ -388,6 +351,8 @@ def check_invariants(
             return "MACD Fast must be < MACD Slow"
         if eff("MOMENTUM_RSI_BEAR") >= eff("MOMENTUM_RSI_BULL"):
             return "RSI Bear Level must be < RSI Bull Level"
+        if eff("MOMENTUM_VOTE_THRESHOLD") < eff("STRATEGY_SCORE_MIN"):
+            return "Score Threshold below the Scout Score Floor has no effect"
 
     # ---- Trend follower ----
     if strategy == "trend_follower":
@@ -406,6 +371,12 @@ def check_invariants(
         if eff("FUNDING_NORMALIZATION_EXIT") >= eff("FUNDING_THRESHOLD"):
             return "Normalization Exit must be < Funding Threshold (else you'd exit immediately)"
 
+    # ---- Volatility breakout ----
+    if strategy == "volatility_breakout":
+        # Bands need 20 bars, and the 2 newest are the breakout and follow-through.
+        if eff("BREAKOUT_LOOKBACK_CANDLES") < eff("BREAKOUT_SQUEEZE_BARS") + 21:
+            return "Lookback Candles must be >= Squeeze Bars Min + 21"
+
     # ---- Pairs reversion ----
     if strategy == "pairs_reversion":
         if eff("PAIRS_ZSCORE_STOP") <= eff("PAIRS_ZSCORE_ENTRY"):
@@ -413,18 +384,12 @@ def check_invariants(
         # Exit z can be negative or 0, but must be below entry in absolute terms
         if abs(eff("PAIRS_ZSCORE_EXIT")) >= eff("PAIRS_ZSCORE_ENTRY"):
             return "|Z-Score Exit| must be < Z-Score Entry"
-
-    # ---- Liquidation cascade v2 ----
-    if strategy == "liquidation_cascade_v2":
-        btc = eff("CASCADE_V2_THRESHOLD_BTC_USD")
-        eth = eff("CASCADE_V2_THRESHOLD_ETH_USD")
-        default = eff("CASCADE_V2_THRESHOLD_DEFAULT_USD")
-        # BTC is the biggest, ETH mid, alts smallest — enforce ordering so
-        # nobody accidentally makes BTC more sensitive than DOGE
-        if not (btc >= eth >= default):
+        # No sample of n values has a member beyond sqrt(n-1) standard deviations.
+        max_z = math.sqrt(eff("PAIRS_LOOKBACK_HOURS") - 1)
+        if eff("PAIRS_ZSCORE_STOP") >= max_z:
             return (
-                "Thresholds must be ordered: BTC >= ETH >= Default "
-                f"(got BTC={btc:.0f}, ETH={eth:.0f}, Default={default:.0f})"
+                f"Z-Score Stop would never trigger: |z| stays below {max_z:.2f} with "
+                f"Lookback Hours {eff('PAIRS_LOOKBACK_HOURS')}"
             )
 
     # ---- Shared risk invariants ----

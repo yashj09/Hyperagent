@@ -88,22 +88,14 @@ HL_RECONCILE_ON_BOOT = os.getenv("HL_RECONCILE_ON_BOOT", "") == "1"
 
 MONITORED_ASSETS = ["BTC", "ETH", "SOL", "DOGE", "XRP", "SUI", "AVAX", "LINK"]
 
-# Minimum signal score at which the AI wrapper bothers asking Claude for
-# reasoning. Below this, we skip the LLM call to save latency/cost on
-# low-conviction signals. Applies to every strategy (not just cascade).
-AI_REASONING_MIN_SCORE = 55
-
 # Scout-tier gate: the lowest composite score at which a strategy will emit a
-# signal at all. Signals between this and AI_REASONING_MIN_SCORE (55) still
+# signal at all. Low-score signals still
 # trade but at reduced size — risk.calculate_position_size scales by
 # score/75, so a score-40 signal auto-shrinks to ~0.53x base. The
 # MIN_POSITION_SIZE_USD floor is the secondary backstop.
 STRATEGY_SCORE_MIN = 40
 
 # --- Trend Follower (replaces Cascade as primary strategy) ---
-# ATR multipliers widened per code review: CTA convention is 4x ATR.
-# 2x was causing whipsaws on pullback entries (you enter close to EMA,
-# a normal retracement takes you out before the trend resumes).
 TREND_ADX_PERIOD = 14
 # Wilder's ADX>25 is the daily-chart standard; on 4h crypto the equivalent
 # "established trend" threshold is 18. 25 was rejecting 8/8 coins on most ticks.
@@ -115,9 +107,11 @@ TREND_CANDLE_INTERVAL = "4h"
 TREND_CANDLE_COUNT = 100
 # 0.5x ATR pullback only catches price at EMA; 1.0x lets normal retrace enter.
 TREND_PULLBACK_ATR_MULT = 2.0     # was 0.5 then 1.0; 2.0 catches extended-but-trending moves
-TREND_STOP_ATR_MULT = 3.0  # was 2.0 — room to breathe on 4h trend trades
+# The trail starts at entry, inside the hard stop, so it always exits first. The
+# hard stop then only sets the exchange backup stop (x NATIVE_STOP_WIDEN_MULT).
+TREND_STOP_ATR_MULT = 3.0  # was 2.0
 TREND_TP_ATR_MULT = 6.0    # was 4.0 — maintain 2:1 R:R with wider stop
-TREND_TRAIL_ATR_MULT = 2.0 # was 1.5 — let winners run
+TREND_TRAIL_ATR_MULT = 2.0 # was 1.5
 
 # --- Momentum (enhanced weighted scoring) ---
 MOMENTUM_RSI_PERIOD = 8
@@ -136,32 +130,40 @@ MOMENTUM_ADX_GATE = 12            # was 20 — let directional-but-choppy bars t
 MOMENTUM_CANDLE_INTERVAL = "1h"
 MOMENTUM_CANDLE_COUNT = 100
 MOMENTUM_HTF_INTERVAL = "4h"
-MOMENTUM_HTF_CANDLE_COUNT = 50
+# EMA55 is undefined below 55 bars and still biased by its first value until
+# about 3x that.
+MOMENTUM_HTF_CANDLE_COUNT = 200
 
-# --- Funding Sniper (research-calibrated thresholds) ---
-# 0.0003 = ~26% APR, 98th percentile on HL — saw signals maybe 2-4x/week.
-# Ethena/Bluefin harvest around 0.00008 (~7% APR) — that's the sweet spot.
+# --- Funding Sniper ---
+# Hyperliquid funding is an HOURLY rate: APR = rate * 24 * 365.
+#   0.0000125 = 11% (the usual baseline)   0.00003 = 26%   0.00008 = 70%
+#   0.0002 = 175%   0.0003 = 263%
+# 0.00008 was picked believing it meant ~7% APR. Over May-Dec 2026 on the
+# monitored coins only ~0.2% of hours reached it.
 FUNDING_THRESHOLD = 0.00008           # was 0.0003
 FUNDING_HIGH_THRESHOLD = 0.0002       # was 0.0008 — keeps 2.5x ratio
 # 3600 = whole hour (no dead-time window). 1800 blocked 50% of hour unnecessarily.
 FUNDING_SETTLEMENT_WINDOW = 3600      # was 1800
-FUNDING_PERSISTENCE_PERIODS = 1       # was 2 — spikes are tradeable
 # Must stay < FUNDING_THRESHOLD (invariant). Lowered to keep the gap.
 FUNDING_NORMALIZATION_EXIT = 0.00003  # was 0.0001
 FUNDING_POSITION_SIZE = 200
+# Rates older than this are unknown: no entry and no funding-based exit.
+FUNDING_MAX_AGE_SEC = 300
 
 # --- Pairs Reversion (cointegration-based) ---
-# 1.5σ fires ~4-6x/day on tight pairs; 2.0σ was ~2-3x/day and rarely caught live.
 PAIRS_ZSCORE_ENTRY = 1.5              # was 2.0
 PAIRS_ZSCORE_EXIT = 0.0
 PAIRS_ZSCORE_STOP = 3.5
 PAIRS_LOOKBACK_HOURS = 48
-PAIRS_CANDLE_COUNT = 72
 PAIRS_CANDLE_INTERVAL = "1h"
-# BTC/ETH corr is typically ~0.95 so this floor's real function is to catch
-# decoupling events. 0.70 was rejecting SOL/AVAX on brief dips.
+# Correlation of hourly RETURNS over the lookback. Median is ~0.85 for BTC/ETH
+# and ~0.67 for SOL/AVAX, so this floor catches decoupling.
 PAIRS_MIN_CORRELATION = 0.55          # was 0.70
 PAIRS_POSITION_SIZE_PER_LEG = 50
+# Stop, trail and target of each single leg, for disasters only: the z-score is
+# the real exit. In May-Dec 2026 data one leg moved over 3.5% in 26% (BTC/ETH)
+# and 49% (SOL/AVAX) of the pair trades, but over 15% in at most about 1%.
+PAIRS_LEG_STOP_PCT = 0.15
 
 # --- Volatility Breakout (squeeze-based) ---
 # Three stacked AND filters each at ~25-30% hit rate = ~2% firing probability.
@@ -188,7 +190,6 @@ MAX_DAILY_LOSS_USD = 100          # absolute fallback
 MAX_DAILY_LOSS_PCT = 0.05         # 5% of account_value — preferred limit; uses whichever is stricter
 MAX_TOTAL_EXPOSURE_MULT = 3.0     # gross notional cap = 3x account_value
 MAX_NET_DIRECTIONAL_POSITIONS = 3 # max |longs - shorts| across all open positions
-MIN_ORDER_SIZE_BTC = 0.001
 TRADE_COOLDOWN_DEFAULT = 300
 
 # Correlation groups — expanded per audit: DOGE + XRP share retail/meme beta;
@@ -203,9 +204,9 @@ CORRELATED_GROUPS = [
 REGIME_UPDATE_INTERVAL = 300
 # Regime thresholds lowered to match strategy ADX gates. The regime
 # classifier runs BEFORE trend/momentum's own ADX checks; if we leave
-# trending=25/ranging=20 while TREND_ADX_THRESHOLD=18, the regime marks
+# trending=25/ranging=20 while the strategy gates are lower, the regime marks
 # coins "ranging" and the strategy skips them before ever seeing its
-# own looser gate. Keep regime aligned with strategy thresholds.
+# own looser gate. Keep REGIME_ADX_RANGING <= the strategies' ADX gates.
 REGIME_ADX_TRENDING = 14          # was 25; lowered alongside TREND_ADX_THRESHOLD
 REGIME_ADX_RANGING = 10           # was 20
 
@@ -218,26 +219,21 @@ STRATEGY_POLL_INTERVAL = 15
 # shows a "Tuning suggestions" panel pointing at params to loosen. At the
 # default 15s poll, 20 ticks = ~5 minutes.
 SUGGESTIONS_STALE_TICKS = 20
-# After this many, we also probe OTHER strategies (funding_carry,
-# liquidation_cascade_v2) to see if one would signal on current data and
-# surface a "try a different strategy" hint. 40 ticks = ~10 minutes.
+# After this many, also hint at Funding Carry when a current funding rate is
+# above its threshold. No other strategy is probed. 40 ticks = ~10 minutes.
 SUGGESTIONS_STALE_TICKS_STRONG = 40
 # Seconds between re-emitting the "Silent for Nm — see Tuning suggestions"
 # dashboard log line. Users who missed the first line (joined mid-session,
 # scrolled past it) get a fresh reminder at this cadence.
 SUGGESTIONS_REPEAT_INTERVAL_SEC = 300
 
-# --- HypeDexer (third-party indexed data) ---
-HYPEDEXER_API_KEY = os.getenv("HYPEDEXER_API_KEY", "")
-HYPEDEXER_BASE_URL = "https://api.hypedexer.com"
-HYPEDEXER_POLL_INTERVAL = 30       # poll liquidations every 30 seconds
-HYPEDEXER_REQUEST_TIMEOUT = 10     # seconds per HTTP call
-
-# --- Liquidation Cascade v2 (uses HypeDexer data) ---
+# --- Liquidation Cascade v2 ---
+# PARKED: the strategy is not registered in app.py because no liquidation data
+# source is wired up. See docs/ for candidate sources.
 # Rolling window tracking the last N minutes of liquidation events per coin/direction
 CASCADE_V2_WINDOW_MINUTES = 60           # look at last hour of liquidations
 CASCADE_V2_MIN_EVENT_USD = 10_000        # ignore sub-$10k "dust" liquidations
-CASCADE_V2_FETCH_LIMIT = 500             # max events per poll (HypeDexer max 2000, but this is per poll)
+CASCADE_V2_FETCH_LIMIT = 500             # events per request; grows if a poll is truncated
 
 # Thresholds — tuned per asset class because BTC liquidates far more in absolute $
 # These are the "X dollars liquidated in one direction in the last hour" triggers
@@ -257,11 +253,4 @@ CASCADE_V2_ACCELERATION_THRESHOLD = 1.3  # last 15 min > 130% of hourly average
 # Exit timing — cascades burn out within 1-3 hours
 CASCADE_V2_MAX_HOLD_SECONDS = 3 * 3600   # 3 hours max
 
-AI_ENABLED_DEFAULT = False
-AI_MODEL_ID = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
-AI_MAX_TOKENS = 200
-AWS_REGION = os.getenv("AWS_DEFAULT_REGION", "us-east-1")
-AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID", "")
-
 DASHBOARD_REFRESH_RATE = 1
-LOG_MAX_LINES = 100
