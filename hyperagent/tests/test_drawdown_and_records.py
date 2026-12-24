@@ -120,7 +120,8 @@ def test_drawdown_unknown_and_stale_equity_never_triggers_stop_but_blocks_entrie
     app.client.down = False
     app.client.equity = (95.0, 95.0)
     app._refresh_equity()
-    app.state.equity_updated -= config.MAX_EQUITY_AGE + 5
+    # Not by rewinding equity_updated: monotonic() is near 0 on a machine that just started.
+    monkeypatch.setattr(config, "MAX_EQUITY_AGE", -1)
     assert app.risk.is_equity_fresh() is False
     assert app._handle_signal(signal("ETH")) == "equity_unknown"
     # Even if account_value is manually set to 60 while stale, update_peak_drawdown ignores it.
