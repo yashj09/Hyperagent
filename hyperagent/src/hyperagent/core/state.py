@@ -58,6 +58,7 @@ class TradeRecord:
     # What is still an estimate until the next syncs look it up: "fee", "funding"
     # or "fills" (nothing proves this close yet).
     unsettled: List[str] = field(default_factory=list)
+    trade_id: str = ""      # links entry records to exit records
 
 
 @dataclass
@@ -76,6 +77,7 @@ class ActivePosition:
     unrealized_pnl: float = 0.0
     # Echoed from signal.pair_id on open. None for standalone positions.
     pair_id: Optional[str] = None
+    trade_id: str = ""      # links entry records to exit records
 
 
 @dataclass
@@ -91,6 +93,7 @@ class PendingEntry:
     size: float
     is_hedge: bool
     created_at: float
+    trade_id: str = ""
 
 
 @dataclass
@@ -201,6 +204,15 @@ class AgentState:
     # Account
     account_value: float = 0.0
     available_margin: float = 0.0
+    equity_updated: float = 0.0  # monotonic timestamp of last fresh equity read
+    mode: str = "testnet"
+    paper_starting_balance: float = 0.0
+
+    # Peak drawdown limits (both modes; persisted)
+    peak_equity: float = 0.0
+    drawdown_stopped: bool = False
+    drawdown_stopped_at: float = 0.0
+    drawdown_mode: str = "normal"  # "normal", "reduce_only", "stopped"
 
     # Regime & analytics
     regime: Dict[str, str] = field(default_factory=dict)

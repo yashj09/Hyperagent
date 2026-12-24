@@ -202,12 +202,36 @@ hyperagent setup
 
 ## Safety
 
-- **Testnet only.** This version signs only on Hyperliquid testnet. It cannot touch your mainnet funds.
-- **Agent-wallet only — you never paste your main private key.** HyperAgent uses Hyperliquid's native "agent wallet" feature. You generate an agent key on [app.hyperliquid-testnet.xyz/API](https://app.hyperliquid-testnet.xyz/API), sign one approval transaction with your main wallet, and paste only the agent key into the wizard. Hyperliquid's exchange enforces that agent keys **cannot withdraw funds** — only place and cancel trades. The wizard checks that the key really is an approved agent of your account.
+- **Testnet or paper only.** `HYPERAGENT_MODE=testnet` (default) signs only on Hyperliquid testnet. `HYPERAGENT_MODE=paper` uses live mainnet market data with pretend money — no key, no wizard, no signing, and no `/exchange` requests. There is no mainnet trading mode; any other `HYPERAGENT_MODE` value exits immediately.
+- **Agent-wallet only — you never paste your main private key.** In testnet mode, HyperAgent uses Hyperliquid's native "agent wallet" feature. You generate an agent key on [app.hyperliquid-testnet.xyz/API](https://app.hyperliquid-testnet.xyz/API), sign one approval transaction with your main wallet, and paste only the agent key into the wizard. Hyperliquid's exchange enforces that agent keys **cannot withdraw funds** — only place and cancel trades. The wizard checks that the key really is an approved agent of your account.
 - **Revocable any time.** If you ever want to cut off the bot, click "Revoke" on the same Hyperliquid page.
 - **The exchange is the source of truth.** Positions are compared with Hyperliquid about every 30 seconds. A close counts only once the exchange confirms it, and entries are refused while anything is uncertain (positions, balance, prices, clock).
 - **Every position gets a stop on the exchange.** If Hyperliquid refuses it, the position is closed. These stops stay active when the app is closed, but trailing stops and strategy exits need it running.
-- **Restarts are safe.** Open positions, trade history, the daily loss and unconfirmed orders are saved to disk. Only one instance can run per account file.
+- **Peak drawdown limits (both modes).** The highest known equity is saved to disk. At 15% below peak (`REDUCE_ONLY_DRAWDOWN_PCT`), new entries pause until equity recovers above that line. At 30% below peak (`STOP_DRAWDOWN_PCT`), all positions are closed and entries stay blocked across restarts until you run `hyperagent resume` (which asks for confirmation and resets the peak to current equity). The daily loss limit (stricter of $100 or 5% of equity) still applies alongside this. On testnet, deposits, withdrawals, and transfers are not automatically adjusted out of peak equity because Hyperliquid's non-funding ledger delta schemas vary across account abstraction modes; a withdrawal can look like a drawdown (run `hyperagent resume` if needed) and a deposit raises the peak. Paper mode has no deposits or withdrawals.
+- **Decision records.** Both modes write append-only monthly JSONL records (`records-<mode>-YYYY-MM.jsonl`) beside the state file covering every signal, refusal, order, fill, exit, funding payment, limit change, and restart (never private keys). A failed write is logged once, blocks new entries, and never stops exits. Run `hyperagent report` to recompute balance and results purely from the records and verify agreement to the cent (against `paper-account.json` in paper mode, or against closed trades since the first record in `state-testnet.json` on testnet, seeding any pre-record open positions from the first restart record and noting excluded open-position fees or older trades).
+- **Restarts are safe.** Open positions, trade history, peak equity, drawdown stop state, daily loss and unconfirmed orders are saved to disk. Paper mode keeps its simulated exchange account (`paper-account.json`) and bot state (`state-paper.json`) separate from testnet files. Only one instance can run per state or paper account file.
+
+## Paper Trading
+
+Run against real mainnet prices and live order books without a key or testnet wallet:
+
+```bash
+HYPERAGENT_MODE=paper HYPERAGENT_ENABLED_STRATEGIES=momentum hyperagent
+```
+
+- Uses live mainnet `l2Book` (walking levels up to the slippage limit with partial fills), 0.045% taker fees, mark-price SL/TP triggers, hourly mainnet funding rates, and maintenance-margin liquidation. Unsettled funding hours (including rates published late, transient fetch failures, or positions closed right after the hour) are saved on disk with the size and oracle price held at the hour and retried with exponential backoff (up to 5 minutes), giving up with a log and decision record if a later hour is published, the coin is delisted, or 24 hours pass.
+- On restart after downtime, or after a sleep or network outage longer than 90 seconds while running with open positions, catches up chronologically using 1-minute mainnet candles (falling back to coarser intervals with a log notice if the exchange returns empty or incomplete 1m data) and `fundingHistory` before matching any new order; if a candle touches both stop and target, the stop is assumed. Transient candle or funding fetch errors fail closed (blocking entries and retrying with backoff) rather than skipping the gap; coins that permanently return no data are logged and skipped. Verified active timestamps are saved at least once per minute while positions are open, and closing or placing/cancelling orders never advances them across unchecked time.
+- Starting balance defaults to `$100` (`HYPERAGENT_PAPER_BALANCE`). Changing it later has no effect on an existing paper account until you run `hyperagent paper-reset`, which archives old paper files after confirmation without deleting them.
+
+### Commands
+
+| Command | Description |
+|---------|-------------|
+| `hyperagent` | Launch the TUI (testnet by default, or paper with `HYPERAGENT_MODE=paper`) |
+| `hyperagent setup` | Run the testnet agent-wallet setup wizard |
+| `hyperagent report` | Recompute balance and PnL from monthly JSONL decision records and check agreement to the cent |
+| `hyperagent resume` | Clear a 30% peak drawdown stop after confirmation and reset peak equity to current equity |
+| `hyperagent paper-reset` | Archive paper state, paper account, and paper decision records after confirmation |
 
 ---
 
@@ -289,11 +313,13 @@ hyperagent
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `HL_MAIN_ADDRESS` | Yes | Your main wallet address (0x…, public) |
-| `HL_AGENT_PRIVATE_KEY` | Yes | Agent wallet private key from Hyperliquid — **never your main key** |
+| `HYPERAGENT_MODE` | No | `testnet` (default) or `paper`. Any other value stops with an error (no mainnet mode exists) |
+| `HYPERAGENT_PAPER_BALANCE` | No | Starting USDC balance for a new paper account (default `100`). Ignored once the paper account exists until `hyperagent paper-reset` |
+| `HL_MAIN_ADDRESS` | Testnet only | Your main wallet address (0x…, public) |
+| `HL_AGENT_PRIVATE_KEY` | Testnet only | Agent wallet private key from Hyperliquid — **never your main key** |
 | `HYPERAGENT_ENABLED_STRATEGIES` | No | Comma-separated strategy keys allowed to open trades (`trend_follower`, `momentum`, `funding_carry`, `volatility_breakout`, `pairs_reversion`). Empty by default — all strategies disabled |
 | `HYPERAGENT_ENV_FILE` | No | Override config file location |
-| `HYPERAGENT_STATE_FILE` | No | Override where positions and trade history are saved (default `~/.config/hyperagent/state-testnet.json`). The log file `hyperagent.log` sits beside it |
+| `HYPERAGENT_STATE_FILE` | No | Override where positions and trade history are saved (default `~/.config/hyperagent/state-testnet.json` or `state-paper.json`). The log file, monthly decision records, and `paper-account.json` sit beside it |
 
 ---
 

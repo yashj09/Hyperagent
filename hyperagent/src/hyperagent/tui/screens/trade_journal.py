@@ -13,7 +13,7 @@ from rich.text import Text
 
 from hyperagent import config
 from hyperagent.core.state import AgentState
-from hyperagent.tui.render import fmt_pnl, fmt_price, sync_rows
+from hyperagent.tui.render import fmt_pnl, fmt_price, paper_banner, sync_rows
 
 
 class TradeJournalScreen(Container):
@@ -33,9 +33,16 @@ class TradeJournalScreen(Container):
             "Status", "Time", "Strategy", "Asset", "Side",
             "Entry", "Exit/Current", "PnL", "Reason",
         )
+        self._sync_header()
+
+    def _sync_header(self) -> None:
+        banner = paper_banner(self.state)
+        title = f"TRADE JOURNAL  •  {banner}" if banner else "TRADE JOURNAL"
+        self.query_one("#journal-header", Static).update(title)
 
     def refresh_journal(self, state: AgentState):
         self.state = state
+        self._sync_header()
         rows = [self._open_row(p) for p in list(state.positions)]
         rows += [self._closed_row(t) for t in reversed(list(state.trade_history))]
         sync_rows(self.query_one("#journal-table", DataTable), rows)

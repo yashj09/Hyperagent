@@ -15,7 +15,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from logging.handlers import RotatingFileHandler
-from typing import Dict, List, Optional, Set, Tuple
+from pathlib import Path
+from typing import Dict, IO, List, Optional, Set, Tuple
 
 from eth_account import Account
 from textual.app import App, ComposeResult
@@ -26,12 +27,14 @@ from textual import work
 from hyperagent import config
 from hyperagent.core.state import ActivePosition, AgentState, PendingEntry, Signal
 from hyperagent.core.client import HyperLiquidClient, TradeResult
+from hyperagent.core.paper import PaperClient
 from hyperagent.core.risk import MIN_ORDER_USD, RiskManager
 from hyperagent.core.regime import RegimeDetector
 from hyperagent.core.candle_cache import CandleCache
 from hyperagent.core.store import (
-    account_address, load_state, lock_state, save_state, state_path,
+    account_address, load_state, lock_state, paper_account_path, save_state, state_path,
 )
+from hyperagent.core.records import DecisionRecorder, format_report, generate_report, list_record_files
 from hyperagent.strategies.base import BaseStrategy
 from hyperagent.strategies.trend_follower import TrendFollowerStrategy
 from hyperagent.strategies.momentum import MomentumStrategy
@@ -89,8 +92,9 @@ class HyperAgentApp(App):
         Binding("q", "quit", "Quit"),
     ]
 
-    def __init__(self):
+    def __init__(self, paper_lock: Optional[IO] = None):
         super().__init__()
+        config.validate_mode()
 
         # Set when the user hits `q` or Ctrl-C. All background @work(thread=True)
         # loops poll this on each iteration and exit cleanly, so Textual's
@@ -100,17 +104,41 @@ class HyperAgentApp(App):
         # which raised KeyboardInterrupt deep inside asyncio.
         self._shutting_down: bool = False
 
-        self.state = AgentState()
+        self.state = AgentState(mode=config.MODE)
+        self.recorder = DecisionRecorder(
+            mode=config.MODE,
+            on_error=self.state.add_log,
+        )
+        self.recorder.seed_seen_from_disk()
 
-        self.client = HyperLiquidClient(testnet=True)
-        self.risk = RiskManager(self.client, self.state)
+        if config.MODE == "paper":
+            self.client = PaperClient(account_lock=paper_lock)
+            self.state.paper_starting_balance = self.client.starting_balance
+            self.title = "HyperAgent [PAPER]"
+            self.sub_title = (
+                f"PAPER | Start: ${self.client.starting_balance:,.2f} | Balance: —"
+            )
+        else:
+            self.client = HyperLiquidClient(testnet=True)
+        self.risk = RiskManager(self.client, self.state, recorder=self.recorder)
 
-        if load_state(self.state):
+        restored = load_state(self.state)
+        if restored:
             self.state.add_log(
                 f"[INIT] Restored {len(self.state.positions)} open position(s), "
                 f"{len(self.state.trade_history)} past trade(s)"
             )
         self.risk.roll_daily()
+        self.recorder.record(
+            "restart",
+            state=self.state,
+            reason="restored" if restored else "fresh_start",
+            extra={
+                "starting_balance": getattr(self.client, "starting_balance", None),
+                "peak_equity": self.state.peak_equity,
+                "drawdown_stopped": self.state.drawdown_stopped,
+            },
+        )
 
         # Held for a whole entry, sync or reconciliation, network calls
         # included. Without it a sync that read the exchange just before an
@@ -191,23 +219,35 @@ class HyperAgentApp(App):
             config.DASHBOARD_REFRESH_RATE, self._refresh_display
         )
 
-        self.state.add_log(
-            "[SAFETY] Testnet mode locked — mainnet trading is disabled."
-        )
-
-        key = config.HL_AGENT_PRIVATE_KEY
-        if key and Account.from_key(key).address.lower() == account_address():
-            warning = (
-                "Trading with the account's own key, which can also withdraw. "
-                "Run `hyperagent setup` to switch to an agent wallet."
+        if config.MODE == "paper":
+            self.state.add_log(
+                "[SAFETY] PAPER mode — live mainnet prices, pretend money "
+                "(no private key, no signing, no /exchange requests)."
             )
-            self.state.add_log(f"[SAFETY] WARNING: {warning}")
-            self.notify(warning, severity="warning", timeout=30)
+        else:
+            self.state.add_log(
+                "[SAFETY] Testnet mode locked — mainnet trading is disabled."
+            )
+            self.state.add_log(
+                "[RISK] Note: testnet deposits/withdrawals are not automatically "
+                "adjusted in peak drawdown tracking."
+            )
+            key = config.HL_AGENT_PRIVATE_KEY
+            if key and Account.from_key(key).address.lower() == account_address():
+                warning = (
+                    "Trading with the account's own key, which can also withdraw. "
+                    "Run `hyperagent setup` to switch to an agent wallet."
+                )
+                self.state.add_log(f"[SAFETY] WARNING: {warning}")
+                self.notify(warning, severity="warning", timeout=30)
 
     def on_unmount(self) -> None:
         # Also reached when the app exits without action_quit (e.g. a crash);
         # the worker threads would otherwise keep the process alive.
         self._shutting_down = True
+        close_fn = getattr(self.client, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     # ------------------------------------------------------------------
     # Actions
@@ -298,6 +338,11 @@ class HyperAgentApp(App):
 
     def _refresh_display(self) -> None:
         """Push latest state into all screen widgets."""
+        if self.state.mode == "paper":
+            bal = f"${self.state.account_value:,.2f}" if self.state.account_value > 0 else "—"
+            self.sub_title = (
+                f"PAPER | Start: ${self.state.paper_starting_balance:,.2f} | Balance: {bal}"
+            )
         if self.state.flash_stop_loss:
             self.state.flash_stop_loss = False
             guarded(
@@ -562,6 +607,15 @@ class HyperAgentApp(App):
 
     def _handle_signal(self, signal: Signal) -> Optional[str]:
         """Open the signal's trade, or return the reason why a gate refused it."""
+        self.recorder.record(
+            "signal",
+            state=self.state,
+            coin=signal.coin,
+            strategy=signal.strategy,
+            direction=signal.direction,
+            score=signal.score,
+            reason=signal.reason,
+        )
         # Bounded wait: this thread also runs the strategy exits.
         reason = "sync_in_progress"
         if self._order_lock.acquire(timeout=10):
@@ -576,6 +630,15 @@ class HyperAgentApp(App):
         if reason:
             self.state.add_log(f"[RISK] {signal.coin} entry refused: {reason}")
             self.state.add_rejected_signal(signal, reason)
+            self.recorder.record(
+                "refusal",
+                state=self.state,
+                coin=signal.coin,
+                strategy=signal.strategy,
+                direction=signal.direction,
+                score=signal.score,
+                reason=reason,
+            )
         self._persist()
         return reason
 
@@ -585,6 +648,8 @@ class HyperAgentApp(App):
             return "strategy_disabled"
         if not self.state.is_running or self._shutting_down:
             return "stopped"
+        if self.recorder.write_failed:
+            return "records_unavailable"
         if self.state.pending_entries:
             return "pending_entry"
         if not self._persist():
@@ -623,6 +688,9 @@ class HyperAgentApp(App):
             return "max_positions"
         if not self.risk.check_net_directional(signal.direction):
             return "net_directional"
+        drawdown_block = self.risk.check_drawdown_limits()
+        if drawdown_block:
+            return drawdown_block
         if not self.risk.check_daily_limits():
             return "daily_loss_or_maxpos"
         return None
@@ -697,9 +765,11 @@ class HyperAgentApp(App):
         *primary* is the leg already open when this one hedges it.
         """
         coin = signal.coin
+        cloid = f"0x{secrets.token_hex(16)}"
         entry = PendingEntry(
-            signal=signal, cloid=f"0x{secrets.token_hex(16)}", size=size,
+            signal=signal, cloid=cloid, size=size,
             is_hedge=primary is not None, created_at=time.time(),
+            trade_id=cloid,
         )
 
         def before_send() -> Optional[str]:
@@ -710,14 +780,30 @@ class HyperAgentApp(App):
             if not self._persist():
                 return "state_not_saved"
             # The price and leverage requests may have taken a while.
+            if self.state.drawdown_stopped:
+                return "drawdown_stop"
             if self.state.killed_at >= signal.timestamp:
                 return "kill_switch"
             if primary is not None:
-                return None if self._is_open(primary) else "the primary leg was closed"
-            if not self.state.is_running or self._shutting_down:
-                return "stopped"
-            if abs(time.time() - signal.timestamp) > MAX_SIGNAL_AGE:
-                return "signal_too_old"
+                if not self._is_open(primary):
+                    return "the primary leg was closed"
+            else:
+                if not self.state.is_running or self._shutting_down:
+                    return "stopped"
+                if abs(time.time() - signal.timestamp) > MAX_SIGNAL_AGE:
+                    return "signal_too_old"
+            if not self.recorder.record(
+                "order",
+                state=self.state,
+                coin=coin,
+                strategy=signal.strategy,
+                direction=signal.direction,
+                score=signal.score,
+                reason=signal.reason,
+                trade_id=entry.trade_id,
+                extra={"side": "buy" if signal.direction == "LONG" else "sell", "size": size, "cloid": cloid, "is_entry": True},
+            ):
+                return "records_unavailable"
             return None
 
         try:
@@ -792,6 +878,7 @@ class HyperAgentApp(App):
         else:
             tp_price = entry_price * (1 + sign * tp_pct)
 
+        trade_id = entry.trade_id or entry.cloid
         position = ActivePosition(
             coin=signal.coin,
             side="long" if is_long else "short",
@@ -807,6 +894,25 @@ class HyperAgentApp(App):
             # clock was fast.
             entry_time=min(entry.created_at, result.timestamp),
             pair_id=signal.pair_id,
+            trade_id=trade_id,
+        )
+        self.recorder.record_fill_once(
+            result.fill_id or f"entry:{result.order_id or entry.cloid}",
+            coin=signal.coin,
+            side="buy" if is_long else "sell",
+            size=result.executed_size,
+            price=entry_price,
+            fee=result.fee,
+            closed_pnl=0.0,
+            is_entry=True,
+            order_id=result.order_id,
+            trade_id=trade_id,
+            strategy=signal.strategy,
+            direction=signal.direction,
+            reason=signal.reason,
+            spread=getattr(result, "spread", None),
+            state=self.state,
+            timestamp=result.timestamp,
         )
         self.state.add_log(
             f"[TRADE] Opened {signal.direction} {signal.coin} size={position.size} "
@@ -841,6 +947,10 @@ class HyperAgentApp(App):
             ]
             self.state.last_trade_time[position.coin] = time.time()
         self._persist()
+        if entry and self.state.drawdown_stopped:
+            self._close([position], tag="RISK", reason="drawdown_stop")
+            if not self._is_open(position):
+                return False
         if entry and self.state.killed_at >= entry.signal.timestamp:
             self._close([position], tag="KILL", reason="manual")
             if not self._is_open(position):
@@ -935,6 +1045,7 @@ class HyperAgentApp(App):
                 ),
                 tuple(e.cloid for e in state.pending_entries),
                 sum(len(t.unsettled) for t in state.trade_history), state.killed_at,
+                state.peak_equity, state.drawdown_stopped, state.drawdown_stopped_at,
             )
         if snapshot == self._persisted:
             return True
@@ -1117,17 +1228,61 @@ class HyperAgentApp(App):
                 f"[SYNC] To adopt or close {', '.join(sorted(new))}, run "
                 "`hyperagent setup` and answer yes to adopting positions."
             )
+        notes = getattr(self.client, "catch_up_notes", None)
+        if notes:
+            for note in list(notes):
+                self.state.add_log(note)
+            notes.clear()
+        self._record_client_funding()
         self._persist()
         return True
 
+    def _record_client_funding(self) -> None:
+        """Record any exchange-applied or abandoned funding events (paper mode)."""
+        getter = getattr(self.client, "get_funding_events", None)
+        if getter is not None:
+            try:
+                events = getter()
+            except Exception:
+                events = []
+            for ev in events:
+                self.recorder.record_funding_once(
+                    str(ev["id"]),
+                    coin=str(ev["coin"]),
+                    usdc=float(ev["usdc"]),
+                    funding_rate=float(ev.get("funding_rate", 0.0)),
+                    price=float(ev.get("price", 0.0)),
+                    size=float(ev.get("szi", 0.0)),
+                    state=self.state,
+                    timestamp=float(ev["time"]) / 1000.0,
+                )
+        abandoned_getter = getattr(self.client, "get_abandoned_funding_events", None)
+        if abandoned_getter is not None:
+            try:
+                abandoned = abandoned_getter()
+            except Exception:
+                abandoned = []
+            for ev in abandoned:
+                self.recorder.record_funding_missing_once(
+                    str(ev["id"]),
+                    coin=str(ev["coin"]),
+                    hour_ms=int(ev["hour_ms"]),
+                    reason=str(ev.get("reason") or "missing"),
+                    price=float(ev.get("oracle_px", 0.0)),
+                    size=float(ev.get("szi", 0.0)),
+                    state=self.state,
+                    timestamp=float(ev["time"]) / 1000.0,
+                )
+
     def _refresh_equity(self) -> None:
-        """Update account value and the Analytics equity curve."""
+        """Update account value, peak drawdown limits, and the Analytics equity curve."""
         try:
             equity, available = asyncio.run(self.client.get_equity())
         except Exception as exc:
             # 0 means unknown: entries are blocked rather than sized blindly.
             self.state.account_value = 0.0
             self.state.available_margin = 0.0
+            self.state.equity_updated = 0.0
             self._log_failure(
                 "equity", f"[SYNC] ERROR: equity unknown, entries blocked: {exc}"
             )
@@ -1135,7 +1290,31 @@ class HyperAgentApp(App):
         self._failing.discard("equity")
         self.state.account_value = equity
         self.state.available_margin = available
+        self.state.equity_updated = time.monotonic() if equity > 0 else 0.0
         self.state.equity_history.append((time.time(), equity))
+
+        transition, should_stop = self.risk.update_peak_drawdown()
+        if transition:
+            self.recorder.record(
+                "limit_change",
+                state=self.state,
+                reason=transition,
+                extra={
+                    "peak_equity": self.state.peak_equity,
+                    "drawdown_mode": self.state.drawdown_mode,
+                    "drawdown_stopped": self.state.drawdown_stopped,
+                },
+            )
+        self._persist()
+        if should_stop:
+            try:
+                messages = asyncio.run(self.risk.stop_close_all())
+                for msg in messages:
+                    self.state.add_log(msg)
+            except Exception as exc:
+                self.state.add_log(f"[RISK] ERROR closing positions on drawdown stop: {exc}")
+                logger.exception("Drawdown stop close error")
+            self._persist()
 
     def _start_reconcile(self) -> None:
         """Ask the user about exchange positions we don't track.
@@ -1470,9 +1649,166 @@ def _run_setup_flow(force: bool = False) -> None:
     importlib.reload(config)
 
 
+def _confirm_cli(prompt: str) -> bool:
+    """Explicit opt-in confirmation (default No) for destructive/risk CLI commands."""
+    try:
+        answer = input(f"{prompt} [y/N] > ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return answer in ("y", "yes")
+
+
+def _cmd_report() -> None:
+    report = generate_report()
+    print(format_report(report))
+    if report.agrees_to_cent is False:
+        raise SystemExit(1)
+
+
+def _cmd_resume() -> None:
+    instance_lock = lock_state()
+    if instance_lock is None:
+        print(
+            f"HyperAgent is already running with {state_path()}.\n"
+            "Quit the running instance before running `hyperagent resume`."
+        )
+        raise SystemExit(1)
+    try:
+        state = AgentState(mode=config.MODE)
+        if not load_state(state) or not state.drawdown_stopped:
+            print("30% drawdown stop is not active — nothing to resume.")
+            return
+
+        print(
+            f"30% peak drawdown stop is active ({config.MODE} mode, "
+            f"previous peak: ${state.peak_equity:,.2f})."
+        )
+        if not _confirm_cli("Confirm reset of peak equity to current equity and resume entries?"):
+            print("Cancelled. Entries remain stopped.")
+            raise SystemExit(1)
+
+        current_equity = 0.0
+        if config.MODE == "paper":
+            acct_lock = lock_state(paper_account_path())
+            if acct_lock is None:
+                print(f"Paper account {paper_account_path()} is locked by another process.")
+                raise SystemExit(1)
+            try:
+                with PaperClient(account_lock=acct_lock) as pc:
+                    try:
+                        current_equity, _ = asyncio.run(pc.get_equity())
+                    except Exception:
+                        current_equity = pc._cash
+            finally:
+                acct_lock.close()
+        elif _config_is_complete():
+            try:
+                client = HyperLiquidClient(testnet=True)
+                current_equity, _ = asyncio.run(client.get_equity())
+            except Exception as exc:
+                print(f"Could not read live equity ({exc}); peak will reset on next sync.")
+                current_equity = 0.0
+
+        state.drawdown_stopped = False
+        state.drawdown_stopped_at = 0.0
+        state.drawdown_mode = "normal"
+        state.peak_equity = current_equity if current_equity > 0 else 0.0
+        save_state(state)
+
+        recorder = DecisionRecorder(mode=config.MODE)
+        recorder.record(
+            "limit_change",
+            state=state,
+            reason="manual_resume",
+            equity=current_equity if current_equity > 0 else None,
+            extra={"peak_equity": state.peak_equity, "drawdown_stopped": False},
+        )
+        if state.peak_equity > 0:
+            print(f"Resumed. Peak equity set to ${state.peak_equity:,.2f}.")
+        else:
+            print("Resumed. Peak equity will be set to current equity on the next sync.")
+    finally:
+        instance_lock.close()
+
+
+def _cmd_paper_reset() -> None:
+    import os as _os
+    import shutil
+
+    override = _os.environ.get("HYPERAGENT_STATE_FILE")
+    p_state = (
+        Path(override).expanduser()
+        if override
+        else Path.home() / ".config" / "hyperagent" / "state-paper.json"
+    )
+    p_acct = paper_account_path(p_state)
+
+    s_lock = lock_state(p_state)
+    if s_lock is None:
+        print(f"Cannot reset: {p_state} is locked by a running process.")
+        raise SystemExit(1)
+    a_lock = lock_state(p_acct)
+    if a_lock is None:
+        s_lock.close()
+        print(f"Cannot reset: {p_acct} is locked by a running process.")
+        raise SystemExit(1)
+
+    try:
+        candidates = [p for p in (p_state, p_acct) if p.is_file()]
+        candidates += list_record_files("paper", state_file=p_state)
+        if not candidates:
+            print("No paper trading files found to archive.")
+            return
+
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        archive_dir = p_state.parent / f"paper-archive-{stamp}"
+        suffix = 1
+        while archive_dir.exists():
+            archive_dir = p_state.parent / f"paper-archive-{stamp}-{suffix}"
+            suffix += 1
+
+        print("Paper trading files to archive (nothing will be deleted):")
+        for f in candidates:
+            print(f"  - {f}")
+        print(f"Archive directory: {archive_dir}")
+        if not _confirm_cli("Archive these paper trading files and start fresh on next run?"):
+            print("Cancelled.")
+            raise SystemExit(1)
+
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        for f in candidates:
+            shutil.move(str(f), str(archive_dir / f.name))
+        print(
+            f"Archived {len(candidates)} file(s) to {archive_dir}.\n"
+            f"Next paper launch will start with HYPERAGENT_PAPER_BALANCE "
+            f"(${config.PAPER_BALANCE:,.2f})."
+        )
+    finally:
+        a_lock.close()
+        s_lock.close()
+
+
 def main() -> None:
     """Console-script entry point (`hyperagent` command)."""
     import sys
+
+    try:
+        config.validate_mode()
+    except ValueError as exc:
+        print(str(exc))
+        raise SystemExit(1)
+
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "report":
+        _cmd_report()
+        return
+    if cmd == "resume":
+        _cmd_resume()
+        return
+    if cmd == "paper-reset":
+        _cmd_paper_reset()
+        return
 
     # Held until the process ends. Before the wizard, which edits the
     # configuration a running instance uses.
@@ -1485,6 +1821,17 @@ def main() -> None:
         )
         raise SystemExit(1)
 
+    paper_lock: Optional[IO] = None
+    if config.MODE == "paper":
+        paper_lock = lock_state(paper_account_path())
+        if paper_lock is None:
+            instance_lock.close()
+            print(
+                f"Another process is already using paper account {paper_account_path()}.\n"
+                "Two processes cannot share one paper account. Quit the other one first."
+            )
+            raise SystemExit(1)
+
     # To a file: log lines on stderr would be drawn over the TUI.
     log_path = state_path().with_name("hyperagent.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1494,32 +1841,41 @@ def main() -> None:
         handlers=[RotatingFileHandler(log_path, maxBytes=5_000_000, backupCount=1)],
     )
 
-    # Subcommand dispatch (bare-bones — one subcommand, no argparse needed).
-    if len(sys.argv) > 1 and sys.argv[1] == "setup":
-        _run_setup_flow(force=True)
-        # After a manual `setup` run, fall through and launch the TUI so
-        # the user doesn't have to type `hyperagent` a second time.
+    if config.MODE == "paper":
+        if cmd == "setup":
+            print("Paper mode requires no private key and no setup wizard.")
+        app = HyperAgentApp(paper_lock=paper_lock)
     else:
-        _run_setup_flow(force=False)
-
-    if not _config_is_complete():
-        # Either the key is missing or it's malformed (hand-edited .env).
-        # Tell the user which, so a truncated-key copy-paste doesn't loop
-        # them through the wizard with no explanation of what went wrong.
-        if not config.HL_AGENT_PRIVATE_KEY:
-            print("No agent wallet configured. Run `hyperagent setup` to set one up.")
+        # Subcommand dispatch for testnet mode.
+        if cmd == "setup":
+            _run_setup_flow(force=True)
+            # After a manual `setup` run, fall through and launch the TUI so
+            # the user doesn't have to type `hyperagent` a second time.
         else:
-            print(
-                "HL_AGENT_PRIVATE_KEY is malformed (expected 0x + 64 hex chars). "
-                "Run `hyperagent setup` to regenerate."
-            )
-        raise SystemExit(1)
+            _run_setup_flow(force=False)
 
-    app = HyperAgentApp()
+        if not _config_is_complete():
+            # Either the key is missing or it's malformed (hand-edited .env).
+            # Tell the user which, so a truncated-key copy-paste doesn't loop
+            # them through the wizard with no explanation of what went wrong.
+            if not config.HL_AGENT_PRIVATE_KEY:
+                print("No agent wallet configured. Run `hyperagent setup` to set one up.")
+            else:
+                print(
+                    "HL_AGENT_PRIVATE_KEY is malformed (expected 0x + 64 hex chars). "
+                    "Run `hyperagent setup` to regenerate."
+                )
+            raise SystemExit(1)
+
+        app = HyperAgentApp()
+
     try:
         app.run()  # returns after the worker threads have finished
     finally:
         app._persist()
+        if paper_lock is not None:
+            paper_lock.close()
+        instance_lock.close()
         if app.state.positions:
             print(
                 "HyperAgent stopped with open positions: "

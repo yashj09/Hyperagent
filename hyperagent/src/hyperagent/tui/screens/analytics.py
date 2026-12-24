@@ -31,7 +31,7 @@ from textual.widgets import DataTable, Static
 from textual_plotext import PlotextPlot
 
 from hyperagent.core.state import ActivePosition, AgentState, TradeRecord
-from hyperagent.tui.render import fmt_pnl, guarded, sync_rows
+from hyperagent.tui.render import fmt_pnl, guarded, paper_banner, sync_rows
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +168,12 @@ class AnalyticsScreen(Container):
             t.add_columns(*cols)
             t.zebra_stripes = True
             t.cursor_type = "row"
+        self._sync_header()
+
+    def _sync_header(self) -> None:
+        banner = paper_banner(self.state)
+        title = f"PERFORMANCE ANALYTICS  •  {banner}" if banner else "PERFORMANCE ANALYTICS"
+        self.query_one("#analytics-header", Static).update(title)
 
     # ------------------------------------------------------------------
     # Refresh (called from app._refresh_display on DASHBOARD_REFRESH_RATE)
@@ -175,6 +181,7 @@ class AnalyticsScreen(Container):
 
     def refresh_data(self, state: AgentState) -> None:
         self.state = state
+        self._sync_header()
         for name, refresh in (
             ("equity chart", self._refresh_equity_chart),
             ("PnL bar charts", self._refresh_bar_charts),

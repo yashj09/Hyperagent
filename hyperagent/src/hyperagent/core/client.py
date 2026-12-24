@@ -96,6 +96,9 @@ class TradeResult:
     timestamp: float
     already_flat: bool = False  # close requested but the exchange has no position
     fee: float = 0.0
+    fill_id: Optional[str] = None
+    spread: Optional[float] = None
+    liquidation_penalty: float = 0.0
 
 
 def _failed(message: str, already_flat: bool = False) -> TradeResult:
@@ -105,11 +108,20 @@ def _failed(message: str, already_flat: bool = False) -> TradeResult:
     )
 
 
-def _filled(price: float, size: float, order_id: Any, fee: Optional[float] = None) -> TradeResult:
+def _filled(
+    price: float,
+    size: float,
+    order_id: Any,
+    fee: Optional[float] = None,
+    fill_id: Optional[str] = None,
+    spread: Optional[float] = None,
+    liquidation_penalty: float = 0.0,
+) -> TradeResult:
     return TradeResult(
         success=True, order_id=str(order_id), executed_price=price,
         executed_size=size, error_message=None, timestamp=time.time(),
         fee=price * size * TAKER_FEE_RATE if fee is None else fee,
+        fill_id=fill_id, spread=spread, liquidation_penalty=liquidation_penalty,
     )
 
 

@@ -47,6 +47,10 @@ class StatusBar(Static):
     def update_status(self, state: AgentState):
         output = Text()
 
+        if getattr(state, "mode", "testnet") == "paper":
+            output.append(" PAPER ", style="bold black on #d29922")
+            output.append("  ", style="dim")
+
         strategy_label = _STRATEGY_LABELS.get(
             state.active_strategy, state.active_strategy
         )
@@ -54,9 +58,13 @@ class StatusBar(Static):
         output.append(strategy_label, style="bold white")
         output.append("  •  ", style="dim")
 
-        # Status: DISABLED / RUNNING / IDLE.
+        # Status: STOPPED (30% DD) / REDUCE-ONLY / DISABLED / RUNNING / IDLE.
         output.append("Status: ", style="dim")
-        if state.active_strategy not in config.ENABLED_STRATEGIES:
+        if getattr(state, "drawdown_stopped", False):
+            output.append("STOPPED (30% DD)", style="bold #f85149")
+        elif getattr(state, "drawdown_mode", "normal") == "reduce_only":
+            output.append("REDUCE-ONLY (15% DD)", style="bold #d29922")
+        elif state.active_strategy not in config.ENABLED_STRATEGIES:
             output.append("DISABLED", style="bold #8b949e")
         elif state.is_running:
             output.append("RUNNING", style="bold #3fb950")
@@ -64,9 +72,14 @@ class StatusBar(Static):
             output.append("IDLE", style="bold #d29922")
         output.append("  •  ", style="dim")
 
-        # Account — dim when zero so it reads as "no data yet" instead
-        # of an alarming "$0".
-        output.append("Account: ", style="dim")
+        # Account — in paper mode show Start and Balance explicitly.
+        if getattr(state, "mode", "testnet") == "paper":
+            output.append("Start: ", style="dim")
+            output.append(f"${state.paper_starting_balance:,.2f}", style="white")
+            output.append("  •  ", style="dim")
+            output.append("Balance: ", style="dim")
+        else:
+            output.append("Account: ", style="dim")
         if state.account_value > 0:
             output.append(
                 f"${state.account_value:,.2f}", style="bold white"

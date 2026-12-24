@@ -31,6 +31,16 @@ def fmt_pnl(pnl: float) -> str:
     return f"+${pnl:,.2f}" if pnl >= 0 else f"-${abs(pnl):,.2f}"
 
 
+def paper_banner(state: AgentState) -> str:
+    """Mode + starting/current balance banner for paper mode, else empty."""
+    if getattr(state, "mode", "testnet") != "paper":
+        return ""
+    start = getattr(state, "paper_starting_balance", 0.0)
+    bal = getattr(state, "account_value", 0.0)
+    bal_str = f"${bal:,.2f}" if bal > 0 else "—"
+    return f"PAPER | Start: ${start:,.2f} | Balance: {bal_str}"
+
+
 def sync_rows(table: DataTable, rows: List[Sequence[str]]) -> None:
     """Make `table` show `rows`, keeping the user's cursor and scroll position."""
     if table.row_count == len(rows):

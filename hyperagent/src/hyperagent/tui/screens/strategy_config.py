@@ -27,6 +27,7 @@ from rich.text import Text
 
 from hyperagent.core.state import AgentState
 from hyperagent.tui.param_schema import ParamSpec, check_invariants, get_specs_for
+from hyperagent.tui.render import paper_banner
 from hyperagent.tui.screens.edit_param_modal import EditParamModal
 from hyperagent import config
 
@@ -173,10 +174,16 @@ class StrategyConfigScreen(Container):
         table.add_columns("Parameter", "Value")
         table.zebra_stripes = True
         self._populate_params_table(self.state.active_strategy)
+        self._sync_header()
         self._sync_start_button()
         # Start hidden — we only know whether to show it once we have
         # tick data, and we never have any at mount time.
         self.query_one("#suggestions-panel", Static).display = False
+
+    def _sync_header(self) -> None:
+        banner = paper_banner(self.state)
+        title = f"STRATEGY CONFIGURATION  •  {banner}" if banner else "STRATEGY CONFIGURATION"
+        self.query_one("#strategy-header", Static).update(title)
 
     # ------------------------------------------------------------------
     # Table population
@@ -293,14 +300,21 @@ class StrategyConfigScreen(Container):
 
     def _sync_start_button(self) -> None:
         enabled = self._strategy_enabled()
-        running = self.state.is_running and enabled
+        stopped_dd = getattr(self.state, "drawdown_stopped", False)
+        running = self.state.is_running and enabled and not stopped_dd
         btn = self.query_one("#strategy-start-btn", Button)
-        btn.disabled = not enabled
+        btn.disabled = (not enabled) or stopped_dd
         btn.label = "Stop Strategy" if running else "Start Strategy"
         btn.variant = "error" if running else "success"
 
         notice = self.query_one("#strategy-disabled-notice", Static)
-        if enabled:
+        if stopped_dd:
+            notice.update(
+                "Stopped at 30% drawdown from peak equity — run `hyperagent resume` "
+                "to confirm and re-enable entries."
+            )
+            notice.display = True
+        elif enabled:
             notice.display = False
         else:
             notice.update(
@@ -383,6 +397,7 @@ class StrategyConfigScreen(Container):
     def refresh_state(self, state: AgentState):
         self.state = state
         # is_running can change without a button press.
+        self._sync_header()
         self._sync_start_button()
         self._update_suggestions()
 

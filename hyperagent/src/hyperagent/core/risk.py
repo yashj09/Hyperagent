@@ -45,9 +45,10 @@ CLOSE_RETRY_MAX_SEC = 60
 class RiskManager:
     """Monitors open positions and enforces risk rules."""
 
-    def __init__(self, client: HyperLiquidClient, state: AgentState):
+    def __init__(self, client: HyperLiquidClient, state: AgentState, recorder=None):
         self.client = client
         self.state = state
+        self.recorder = recorder
         # Positions whose close failed or filled only partly, by coin, with the
         # exit's tag and reason. check_trailing_stops() retries until confirmed.
         self._pending_exits: Dict[str, Tuple[ActivePosition, str, str]] = {}
@@ -157,6 +158,9 @@ class RiskManager:
         with self.state._lock:
             for pos in self.state.positions:
                 if pos.coin in self.state.closing:
+                    continue
+                if self.state.drawdown_stopped and not self._backing_off(pos, "drawdown_stop"):
+                    exits.append((pos, "RISK", "drawdown_stop"))
                     continue
                 reason = self._exit_reason(pos)
                 if reason and not self._backing_off(pos, reason):
@@ -282,9 +286,71 @@ class RiskManager:
 
         size = min(result.executed_size, pos.size)
         fee = result.fee * size / result.executed_size
+        liq_penalty = getattr(result, "liquidation_penalty", 0.0) * size / result.executed_size
+        trade_id = pos.trade_id
+        close_side = "sell" if pos.side == "long" else "buy"
         pnl = self._book_close(
-            pos, size, result.executed_price, fee, reason, order_id=result.order_id
+            pos, size, result.executed_price, fee, reason, order_id=result.order_id,
+            liquidation_penalty=liq_penalty,
         )
+        # Never block or delay exits on recording.
+        if self.recorder is not None:
+            fill_id = result.fill_id or (
+                f"close:{result.order_id}:{pos.coin}:{size}:{result.executed_price}:{result.timestamp}"
+                if result.order_id
+                else f"close:{trade_id}:{pos.coin}:{size}:{result.executed_price}:{result.timestamp}"
+            )
+            gross = self._calculate_pnl_values(pos.side, pos.entry_price, result.executed_price, size)
+            self.recorder.record(
+                "order",
+                state=self.state,
+                coin=pos.coin,
+                strategy=pos.signal.strategy if pos.signal else None,
+                direction="SHORT" if close_side == "sell" else "LONG",
+                reason=reason,
+                prices={pos.coin: result.executed_price},
+                spread=getattr(result, "spread", None),
+                trade_id=trade_id,
+                extra={"side": close_side, "size": size, "reduce_only": True, "order_id": result.order_id},
+            )
+            self.recorder.record_fill_once(
+                fill_id,
+                coin=pos.coin,
+                side=close_side,
+                size=size,
+                price=result.executed_price,
+                fee=fee,
+                closed_pnl=gross,
+                liquidation_penalty=liq_penalty,
+                is_entry=False,
+                order_id=result.order_id,
+                trade_id=trade_id,
+                strategy=pos.signal.strategy if pos.signal else None,
+                direction=pos.side.upper(),
+                reason=reason,
+                spread=getattr(result, "spread", None),
+                state=self.state,
+                timestamp=result.timestamp,
+            )
+            self.recorder.record(
+                "exit",
+                state=self.state,
+                coin=pos.coin,
+                strategy=pos.signal.strategy if pos.signal else None,
+                direction=pos.side.upper(),
+                reason=reason,
+                prices={pos.coin: result.executed_price},
+                spread=getattr(result, "spread", None),
+                trade_id=trade_id,
+                extra={
+                    "entry_price": pos.entry_price,
+                    "exit_price": result.executed_price,
+                    "size": size,
+                    "pnl": pnl,
+                    "fees": fee + pos.entry_price * size * TAKER_FEE_RATE,
+                    "order_id": result.order_id,
+                },
+            )
         if self._is_tracked(pos):
             self._backoff.pop(pos.coin, None)  # it does fill, so keep going
             return self._keep_open(
@@ -365,7 +431,59 @@ class RiskManager:
         proven, notional, gross, fee, taken = self._unbooked(pos.coin, size, fills)
         if proven > SIZE_EPS:
             price = notional / proven
-            pnl = self._book_close(pos, proven, price, fee, "exchange", gross, fills=taken)
+            fill_by_id = {f["id"]: f for f in fills}
+            liq_penalty = sum(
+                float(fill_by_id[fid].get("liquidation_penalty", 0.0)) * part / fill_by_id[fid]["sz"]
+                for fid, part in taken.items()
+                if fid in fill_by_id and fill_by_id[fid]["sz"] > 0
+            )
+            pnl = self._book_close(
+                pos, proven, price, fee, "exchange", gross, fills=taken,
+                liquidation_penalty=liq_penalty,
+            )
+            if self.recorder is not None:
+                close_side = "sell" if pos.side == "long" else "buy"
+                for fid, part in taken.items():
+                    f = fill_by_id.get(fid)
+                    if not f:
+                        continue
+                    ratio = part / f["sz"] if f["sz"] > 0 else 1.0
+                    self.recorder.record_fill_once(
+                        str(fid),
+                        coin=pos.coin,
+                        side=close_side,
+                        size=part,
+                        price=float(f["px"]),
+                        fee=float(f["fee"]) * ratio,
+                        closed_pnl=float(f["closedPnl"]) * ratio,
+                        liquidation_penalty=float(f.get("liquidation_penalty", 0.0)) * ratio,
+                        is_entry=False,
+                        order_id=str(f["oid"]),
+                        trade_id=pos.trade_id,
+                        strategy=pos.signal.strategy if pos.signal else None,
+                        direction=pos.side.upper(),
+                        reason=str(f.get("reason") or "exchange"),
+                        state=self.state,
+                        timestamp=float(f["time"]) / 1000.0,
+                    )
+                self.recorder.record(
+                    "exit",
+                    state=self.state,
+                    coin=pos.coin,
+                    strategy=pos.signal.strategy if pos.signal else None,
+                    direction=pos.side.upper(),
+                    reason="exchange",
+                    prices={pos.coin: price},
+                    trade_id=pos.trade_id,
+                    extra={
+                        "entry_price": pos.entry_price,
+                        "exit_price": price,
+                        "size": proven,
+                        "pnl": pnl,
+                        "fees": fee + pos.entry_price * proven * TAKER_FEE_RATE,
+                        "liquidation_penalty": liq_penalty,
+                    },
+                )
             done.append((proven, price, pnl, ""))
         left = round(size - proven, 8)
         if left > SIZE_EPS and self._confirmed_missing(pos.coin):
@@ -375,6 +493,24 @@ class RiskManager:
             pnl = self._book_close(
                 pos, left, price, left * price * TAKER_FEE_RATE, "exchange", estimated=True
             )
+            if self.recorder is not None:
+                self.recorder.record(
+                    "exit",
+                    state=self.state,
+                    coin=pos.coin,
+                    strategy=pos.signal.strategy if pos.signal else None,
+                    direction=pos.side.upper(),
+                    reason="exchange_estimated",
+                    prices={pos.coin: price},
+                    trade_id=pos.trade_id,
+                    extra={
+                        "entry_price": pos.entry_price,
+                        "exit_price": price,
+                        "size": left,
+                        "pnl": pnl,
+                        "estimated": True,
+                    },
+                )
             done.append((left, price, pnl, " (estimated: fills missing)"))
         return "; ".join(
             f"[{tag}] {pos.coin} {pos.side.upper()} {sz:g} was closed on the exchange "
@@ -386,13 +522,13 @@ class RiskManager:
         self, pos: ActivePosition, size: float, exit_price: float,
         exit_fee: float, reason: str, gross: Optional[float] = None,
         order_id: Optional[str] = None, fills: Optional[Dict[str, float]] = None,
-        estimated: bool = False,
+        estimated: bool = False, liquidation_penalty: float = 0.0,
     ) -> float:
         """Record a confirmed close of *size*, untrack what is gone, return net PnL."""
         if gross is None:
             gross = self._calculate_pnl(pos, exit_price) * size / pos.size
         fees = exit_fee + pos.entry_price * size * TAKER_FEE_RATE  # entries are taker IOC
-        pnl = gross - fees
+        pnl = gross - fees - liquidation_penalty
         closed = size >= pos.size - SIZE_EPS
         record = TradeRecord(
             coin=pos.coin, side=pos.side, strategy=pos.signal.strategy,
@@ -403,6 +539,7 @@ class RiskManager:
             # Looked up by the next sync: nothing may wait for that while other
             # positions need closing.
             unsettled=["fee"] * bool(order_id) + ["fills"] * estimated + ["funding"] * closed,
+            trade_id=pos.trade_id,
         )
         self.roll_daily()
         with self.state._lock:
@@ -429,13 +566,20 @@ class RiskManager:
         messages = []
         for record in [t for t in list(self.state.trade_history) if t.unsettled]:
             coin, todo, fills, funding = record.coin, record.unsettled, [], 0.0
+            funding_pending = False
             try:
                 if "fee" in todo or "fills" in todo:
                     fills = await self._fills_since_entry(record)
                 if "funding" in todo:
-                    funding = await self.client.get_funding(
+                    has_pending = getattr(self.client, "has_pending_funding", None)
+                    if callable(has_pending) and has_pending(
                         coin, int(record.entry_time * 1000), int(record.exit_time * 1000)
-                    )
+                    ):
+                        funding_pending = True
+                    else:
+                        funding = await self.client.get_funding(
+                            coin, int(record.entry_time * 1000), int(record.exit_time * 1000)
+                        )
             except Exception as exc:
                 logger.warning("Costs of the %s close unavailable: %s", coin, exc)
                 messages.append(
@@ -443,24 +587,29 @@ class RiskManager:
                 )
                 continue
 
+            fee_delta = 0.0
+            late_fills: List[Tuple[dict, float]] = []
             with self.state._lock:
-                before, keep, change = record.pnl, [], funding
+                before, keep, change = record.pnl, ["funding"] if funding_pending else [], funding
                 entry_fee = record.entry_price * record.size * TAKER_FEE_RATE
                 if "fee" in todo:
                     ours = [f for f in fills if str(f["oid"]) == record.order_id]
                     if abs(sum(f["sz"] for f in ours) - record.size) < 1e-6:
                         fees = entry_fee + sum(f["fee"] for f in ours)
+                        fee_delta = fees - record.fees
                         change += record.fees - fees
                         record.fees = fees
                 if "fills" in todo:
                     size, notional, gross, fee, taken = self._unbooked(coin, record.size, fills)
                     if size >= record.size - SIZE_EPS:
+                        fill_by_id = {f["id"]: f for f in fills}
+                        late_fills = [(fill_by_id[fid], part) for fid, part in taken.items() if fid in fill_by_id]
                         change += gross - self._calculate_pnl(record, record.exit_price)
                         change += record.fees - (entry_fee + fee)
                         record.fees, record.fills = entry_fee + fee, taken
                         record.exit_price = notional / size
                     elif time.time() - record.exit_time < FILLS_WAIT_SEC:
-                        keep = ["fills"]
+                        keep.append("fills")
                     else:
                         messages.append(f"[SYNC] No fills found for the {coin} close, estimate kept")
                 record.unsettled = keep
@@ -468,6 +617,48 @@ class RiskManager:
                 self.state.winning_trades += (record.pnl > 0) - (before > 0)
                 if time.strftime("%Y-%m-%d", time.gmtime(record.exit_time)) == self.state.daily_date:
                     self.state.daily_pnl += change
+            if self.recorder is not None:
+                if abs(fee_delta) > 1e-9:
+                    self.recorder.record(
+                        "fee_adjustment",
+                        state=self.state,
+                        coin=coin,
+                        trade_id=record.trade_id,
+                        extra={
+                            "adjustment_id": f"fee:{record.order_id}:{record.exit_time}",
+                            "fee_delta": fee_delta,
+                        },
+                    )
+                if late_fills:
+                    close_side = "sell" if record.side == "long" else "buy"
+                    for f, part in late_fills:
+                        ratio = part / f["sz"] if f["sz"] > 0 else 1.0
+                        self.recorder.record_fill_once(
+                            str(f["id"]),
+                            coin=coin,
+                            side=close_side,
+                            size=part,
+                            price=float(f["px"]),
+                            fee=float(f["fee"]) * ratio,
+                            closed_pnl=float(f["closedPnl"]) * ratio,
+                            is_entry=False,
+                            order_id=str(f["oid"]),
+                            trade_id=record.trade_id,
+                            strategy=record.strategy,
+                            direction=record.side.upper(),
+                            reason="exchange_late_fill",
+                            state=self.state,
+                            timestamp=float(f["time"]) / 1000.0,
+                        )
+                if "funding" in todo and abs(funding) > 1e-9 and not hasattr(self.client, "get_funding_events"):
+                    self.recorder.record_funding_once(
+                        f"trade_funding:{coin}:{record.entry_time}:{record.exit_time}",
+                        coin=coin,
+                        usdc=funding,
+                        funding_rate=0.0,
+                        state=self.state,
+                        timestamp=record.exit_time,
+                    )
             if "fills" in todo and not keep and coin not in self.state.untracked_coins:
                 if not any(p.coin == coin for p in list(self.state.positions)):
                     await self._cancel_leftovers(coin)
@@ -723,11 +914,115 @@ class RiskManager:
                 self.state.daily_pnl = 0.0
             self.state.daily_date = today
 
+    def is_equity_fresh(self) -> bool:
+        """True if account equity is known (> 0) and fresh."""
+        if self.state.account_value <= 0:
+            return False
+        if (
+            self.state.equity_updated > 0
+            and time.monotonic() - self.state.equity_updated > config.MAX_EQUITY_AGE
+        ):
+            return False
+        return True
+
     def _equity_known(self) -> bool:
-        if self.state.account_value > 0:
-            return True
-        self.state.add_log("[RISK] Account equity unknown or zero — entry blocked")
-        return False
+        if self.state.account_value <= 0:
+            self.state.add_log("[RISK] Account equity unknown or zero — entry blocked")
+            return False
+        if (
+            self.state.equity_updated > 0
+            and time.monotonic() - self.state.equity_updated > config.MAX_EQUITY_AGE
+        ):
+            self.state.add_log("[RISK] Account equity is stale — entry blocked")
+            return False
+        return True
+
+    def update_peak_drawdown(self) -> Tuple[Optional[str], bool]:
+        """Update peak equity and evaluate 15% reduce-only / 30% stop limits.
+
+        Returns (transition_event, should_close_all).
+        - Unknown or stale equity never updates the peak and never triggers a stop.
+        - 30% stop persists across restarts until cleared by `hyperagent resume`.
+        """
+        eps = 1e-12
+        with self.state._lock:
+            if self.state.drawdown_stopped:
+                self.state.drawdown_mode = "stopped"
+                return None, bool(self.state.positions)
+            if not self.is_equity_fresh():
+                return None, False
+
+            equity = self.state.account_value
+            if equity > self.state.peak_equity:
+                self.state.peak_equity = equity
+
+            peak = self.state.peak_equity
+            drawdown = (peak - equity) / peak if peak > 0 else 0.0
+            prev = self.state.drawdown_mode
+
+            if drawdown >= config.STOP_DRAWDOWN_PCT - eps:
+                self.state.drawdown_stopped = True
+                self.state.drawdown_stopped_at = time.time()
+                self.state.drawdown_mode = "stopped"
+                self.state.add_log(
+                    f"[RISK] STOP DRAWDOWN ({drawdown:.1%} >= {config.STOP_DRAWDOWN_PCT:.0%}, "
+                    f"equity=${equity:,.2f}, peak=${peak:,.2f}) — closing all positions; "
+                    "run `hyperagent resume` to re-enable entries"
+                )
+                return ("drawdown_stop" if prev != "stopped" else None), True
+
+            if drawdown >= config.REDUCE_ONLY_DRAWDOWN_PCT - eps:
+                self.state.drawdown_mode = "reduce_only"
+                if prev != "reduce_only":
+                    self.state.add_log(
+                        f"[RISK] REDUCE-ONLY DRAWDOWN ({drawdown:.1%} >= "
+                        f"{config.REDUCE_ONLY_DRAWDOWN_PCT:.0%}, equity=${equity:,.2f}, "
+                        f"peak=${peak:,.2f}) — no new entries"
+                    )
+                    return "drawdown_reduce_only", False
+                return None, False
+
+            self.state.drawdown_mode = "normal"
+            if prev == "reduce_only":
+                self.state.add_log(
+                    f"[RISK] Drawdown recovered ({drawdown:.1%} < "
+                    f"{config.REDUCE_ONLY_DRAWDOWN_PCT:.0%}, equity=${equity:,.2f}, "
+                    f"peak=${peak:,.2f}) — entries allowed again"
+                )
+                return "drawdown_normal", False
+            return None, False
+
+    def check_drawdown_limits(self) -> Optional[str]:
+        """Return refusal reason if peak drawdown blocks entries, else None."""
+        eps = 1e-12
+        with self.state._lock:
+            if self.state.drawdown_stopped:
+                return "drawdown_stop"
+            if not self._equity_known():
+                return "equity_unknown"
+            peak = self.state.peak_equity
+            equity = self.state.account_value
+            if peak > 0:
+                drawdown = (peak - equity) / peak
+                if drawdown >= config.STOP_DRAWDOWN_PCT - eps:
+                    return "drawdown_stop"
+                if drawdown >= config.REDUCE_ONLY_DRAWDOWN_PCT - eps:
+                    return "drawdown_reduce_only"
+        return None
+
+    async def stop_close_all(self) -> List[str]:
+        """Close every open position due to 30% drawdown stop.
+
+        Never waits for entries; clears backoff so the stop fires immediately.
+        Positions already in flight are skipped without double-closing, and
+        failed closes stay tracked and are retried by check_trailing_stops().
+        """
+        with self.state._lock:
+            targets = list(self.state.positions)
+            self._backoff.clear()
+        if not targets:
+            return []
+        return await self.close_positions(targets, "RISK", "drawdown_stop")
 
     def check_daily_limits(self) -> bool:
         """
@@ -883,6 +1178,12 @@ class RiskManager:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _calculate_pnl_values(side: str, entry_price: float, exit_price: float, size: float) -> float:
+        if side == "long":
+            return (exit_price - entry_price) * size
+        return (entry_price - exit_price) * size
 
     @staticmethod
     def _calculate_pnl(pos: ActivePosition, exit_price: float) -> float:

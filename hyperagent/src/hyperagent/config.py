@@ -65,6 +65,36 @@ if ENV_FILE_PATH is not None:
 MAINNET_API_URL = "https://api.hyperliquid.xyz"
 TESTNET_API_URL = "https://api.hyperliquid-testnet.xyz"
 
+# Trading mode: "testnet" (default) or "paper". No mainnet mode exists.
+VALID_MODES: frozenset[str] = frozenset({"testnet", "paper"})
+MODE: str = os.getenv("HYPERAGENT_MODE", "").strip().lower() or "testnet"
+
+
+def validate_mode() -> str:
+    """Return MODE if valid, else raise ValueError with a clear message."""
+    if MODE not in VALID_MODES:
+        raise ValueError(
+            f"Invalid HYPERAGENT_MODE={MODE!r}. Allowed modes: 'testnet', 'paper' "
+            "(mainnet trading is not supported)."
+        )
+    return MODE
+
+
+def _parse_paper_balance(raw: str) -> float:
+    raw = raw.strip()
+    if not raw:
+        return 100.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return -1.0
+    return value
+
+
+PAPER_BALANCE: float = _parse_paper_balance(
+    os.getenv("HYPERAGENT_PAPER_BALANCE", "100")
+)
+
 # Agent wallet (see README "Safety"): a trade-only, revocable key the user
 # approves on app.hyperliquid-testnet.xyz/API. It cannot withdraw funds —
 # that permission is exchange-enforced, not something we implement here.
@@ -216,6 +246,9 @@ NATIVE_STOP_WIDEN_MULT = 1.5      # native HL stops set 50% wider than software 
 MAX_CONCURRENT_POSITIONS = 5
 MAX_DAILY_LOSS_USD = 100          # absolute fallback
 MAX_DAILY_LOSS_PCT = 0.05         # 5% of account_value — preferred limit; uses whichever is stricter
+REDUCE_ONLY_DRAWDOWN_PCT = 0.15   # 15% drop from peak equity -> no new entries
+STOP_DRAWDOWN_PCT = 0.30          # 30% drop from peak equity -> close all & require `hyperagent resume`
+MAX_EQUITY_AGE = 120              # seconds before equity is considered stale
 MAX_TOTAL_EXPOSURE_MULT = 3.0     # gross notional cap = 3x account_value
 MAX_NET_DIRECTIONAL_POSITIONS = 3 # max |longs - shorts| across all open positions
 TRADE_COOLDOWN_DEFAULT = 300

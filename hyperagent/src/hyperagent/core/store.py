@@ -33,7 +33,14 @@ def state_path() -> Path:
     override = os.environ.get("HYPERAGENT_STATE_FILE")
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".config" / "hyperagent" / "state-testnet.json"
+    filename = "state-paper.json" if config.MODE == "paper" else "state-testnet.json"
+    return Path.home() / ".config" / "hyperagent" / filename
+
+
+def paper_account_path(state_file: Optional[Path] = None) -> Path:
+    """Separate storage file for the paper exchange account (beside state)."""
+    base = Path(state_file) if state_file is not None else state_path()
+    return base.with_name("paper-account.json")
 
 
 def lock_state(path: Optional[Path] = None) -> Optional[IO]:
@@ -77,6 +84,8 @@ def atomic_write(path: Path, text: str) -> None:
 
 
 def account_address() -> str:
+    if config.MODE == "paper":
+        return "paper"
     address = config.HL_MAIN_ADDRESS
     if not address and config.HL_AGENT_PRIVATE_KEY:
         address = Account.from_key(config.HL_AGENT_PRIVATE_KEY).address
@@ -97,6 +106,9 @@ def save_state(state: AgentState, path: Optional[Path] = None) -> None:
                 "winning_trades": state.winning_trades,
                 "last_trade_time": dict(state.last_trade_time),
                 "killed_at": state.killed_at,
+                "peak_equity": state.peak_equity,
+                "drawdown_stopped": state.drawdown_stopped,
+                "drawdown_stopped_at": state.drawdown_stopped_at,
             }
         # default: strategies compute with numpy, whose scalars json rejects.
         text = json.dumps(data, default=lambda o: o.item())
@@ -113,6 +125,7 @@ def load_state(state: AgentState, path: Optional[Path] = None) -> bool:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         address = str(data["address"])
+        drawdown_stopped = bool(data.get("drawdown_stopped", False))
         loaded = {
             "positions": [_build(ActivePosition, p) for p in data["positions"]],
             # .get(): absent in files written before the field existed.
@@ -128,6 +141,10 @@ def load_state(state: AgentState, path: Optional[Path] = None) -> bool:
                 c: float(t) for c, t in data["last_trade_time"].items()
             },
             "killed_at": float(data.get("killed_at", 0.0)),
+            "peak_equity": float(data.get("peak_equity", 0.0)),
+            "drawdown_stopped": drawdown_stopped,
+            "drawdown_stopped_at": float(data.get("drawdown_stopped_at", 0.0)),
+            "drawdown_mode": "stopped" if drawdown_stopped else "normal",
         }
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         logger.error("State file %s is unusable: %s", path, exc)
