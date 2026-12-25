@@ -43,6 +43,24 @@ def paper_account_path(state_file: Optional[Path] = None) -> Path:
     return base.with_name("paper-account.json")
 
 
+def ai_state_path(state_file: Optional[Path] = None) -> Path:
+    """Persistent AI trader state (day-start equity, trades/day, lessons, failures)."""
+    base = Path(state_file) if state_file is not None else state_path()
+    return base.with_name("ai-state.json")
+
+
+def ai_spending_path(state_file: Optional[Path] = None) -> Path:
+    """Persistent AI API spending ledger ($3/day, $90/month, crash-safe reservations)."""
+    base = Path(state_file) if state_file is not None else state_path()
+    return base.with_name("ai-spending.json")
+
+
+def ai_universe_path(state_file: Optional[Path] = None) -> Path:
+    """Weekly-refreshed top-15 Hyperliquid perp universe for AI trader."""
+    base = Path(state_file) if state_file is not None else state_path()
+    return base.with_name("ai-universe.json")
+
+
 def lock_state(path: Optional[Path] = None) -> Optional[IO]:
     """Claim the state file for this process. None if another one has it.
 

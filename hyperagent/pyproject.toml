@@ -28,6 +28,7 @@ classifiers = [
     "Topic :: Office/Business :: Financial :: Investment",
 ]
 dependencies = [
+    "anthropic>=1.0.0,<2",
     "textual>=8.2.0,<9",
     "textual-plotext>=1.0.1,<2",
     "hyperliquid-python-sdk>=0.23.0,<0.25",

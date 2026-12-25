@@ -30,6 +30,7 @@ _STRATEGY_LABELS = {
     "funding_carry": "Funding Carry",
     "volatility_breakout": "Volatility Breakout",
     "pairs_reversion": "Pairs Reversion",
+    "ai_trader": "AI Trader",
 }
 
 
@@ -123,6 +124,10 @@ class StrategyTickPanel(Static):
         super().__init__("", id="strategy-tick-panel", **kwargs)
 
     def update_tick(self, state: AgentState):
+        if state.active_strategy == "ai_trader":
+            self._update_ai_tick(state)
+            return
+
         output = Text()
         output.append("Tick: ", style="dim")
 
@@ -235,6 +240,84 @@ class StrategyTickPanel(Static):
             output.append("\n", style="dim")
             output.append("↳ ", style="#a371f7")
             output.append(state.active_alternatives[0], style="#a371f7")
+
+        self.update(output)
+
+    def _update_ai_tick(self, state: AgentState) -> None:
+        """Compact AI Trader status row in the existing dashboard style."""
+        output = Text()
+        output.append("AI: ", style="dim")
+
+        if getattr(state, "mode", "testnet") != "paper":
+            output.append("PAPER MODE ONLY", style="bold #f85149")
+            output.append("  — set HYPERAGENT_MODE=paper to run ai_trader", style="dim")
+            self.update(output)
+            return
+
+        if "ai_trader" not in config.ENABLED_STRATEGIES:
+            output.append("disabled", style="dim")
+            output.append(
+                "  — set HYPERAGENT_MODE=paper HYPERAGENT_ENABLED_STRATEGIES=ai_trader",
+                style="dim",
+            )
+            self.update(output)
+            return
+
+        info = state.ai_status or {}
+        now = time.time()
+
+        last_ts = float(info.get("last_decision_time") or 0.0)
+        last_summary = str(info.get("last_decision_summary") or "")
+        if info.get("calling_now"):
+            output.append("calling Claude…", style="bold #d29922")
+        elif last_ts > 0:
+            age_min = max(0, int((now - last_ts) // 60))
+            age_str = f"{int(max(0, now - last_ts))}s ago" if age_min < 1 else f"{age_min}m ago"
+            output.append(f"last {age_str}", style="white")
+            if last_summary:
+                output.append(f" ({last_summary[:55]})", style="dim")
+        else:
+            output.append("no decision yet", style="dim")
+
+        output.append("  •  ", style="dim")
+
+        next_ts = float(info.get("next_call_time") or 0.0)
+        if not state.is_running:
+            output.append("next: stopped", style="dim")
+        elif next_ts > 0:
+            rem_min = max(0, int((next_ts - now + 59) // 60))
+            next_utc = time.strftime("%H:%MZ", time.gmtime(next_ts))
+            output.append(f"next {next_utc} ({rem_min}m)", style="white")
+        else:
+            output.append("next: —", style="dim")
+
+        output.append("  •  ", style="dim")
+
+        spend_day = float(info.get("spend_today_usd") or 0.0)
+        budget_day = float(info.get("daily_budget_usd") or 3.0)
+        spend_mo = float(info.get("spend_month_usd") or 0.0)
+        budget_mo = float(info.get("monthly_budget_usd") or 90.0)
+        output.append("API: ", style="dim")
+        output.append(
+            f"${spend_day:.2f}/${budget_day:.0f}d  ${spend_mo:.2f}/${budget_mo:.0f}m",
+            style="white",
+        )
+
+        output.append("  •  ", style="dim")
+
+        trades_today = int(info.get("trades_today") or 0)
+        max_trades = int(info.get("max_trades_per_day") or 6)
+        output.append(f"Trades: {trades_today}/{max_trades}", style="white")
+
+        output.append("  •  ", style="dim")
+
+        if info.get("paused"):
+            reason = str(info.get("pause_reason") or "paused")
+            output.append(f"PAUSED ({reason})", style="bold #f85149")
+        elif state.is_running:
+            output.append("ACTIVE", style="bold #3fb950")
+        else:
+            output.append("IDLE", style="bold #d29922")
 
         self.update(output)
 

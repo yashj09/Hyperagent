@@ -63,6 +63,12 @@ STRATEGY_DESCRIPTIONS = {
         "other when the z-score is stretched, closing when it reverts or stretches "
         "further to the stop. Reduces market exposure but does not remove it."
     ),
+    "ai_trader": (
+        "AI Trader (Paper Only — Experimental)\n"
+        "Claude reviews market data, open plans, past lessons and recent refusals on a "
+        "fixed hourly schedule and returns structured actions. Every guardrail shown "
+        "below is enforced in code and cannot be changed here or by the model."
+    ),
 }
 
 
@@ -111,6 +117,7 @@ class StrategyConfigScreen(Container):
                         ("Funding Carry", "funding_carry"),
                         ("Volatility Breakout", "volatility_breakout"),
                         ("Pairs Reversion", "pairs_reversion"),
+                        ("AI Trader (Paper Only)", "ai_trader"),
                     ],
                     value=self.state.active_strategy,
                     allow_blank=False,
@@ -199,6 +206,25 @@ class StrategyConfigScreen(Container):
         self._row_specs = []
 
         specs = get_specs_for(strategy)
+        if strategy == "ai_trader":
+            from hyperagent.core import ai_limits as _al
+            table.add_row("[b]─── AI Trader Guardrails (Read-Only) ───[/b]", "")
+            self._row_specs.append(None)
+            for label, val in (
+                ("Mode", "paper only"),
+                ("Model / Effort", f"{_al.CLAUDE_MODEL} / {_al.CLAUDE_EFFORT}"),
+                ("Peak Drawdown", f"{_al.REDUCE_ONLY_DRAWDOWN_PCT:.0%} pause / {_al.STOP_DRAWDOWN_PCT:.0%} close all"),
+                ("UTC Day Loss", f"{_al.MAX_DAY_LOSS_PCT:.0%} of 00:00 UTC equity"),
+                ("Risk Per Trade", f"<= {_al.MAX_RISK_PER_TRADE_PCT:.0%} incl. fees & 0.2% slip"),
+                ("Leverage", f"<= {_al.MAX_TOTAL_LEVERAGE:g}x total, {_al.MAX_COIN_LEVERAGE:g}x per coin"),
+                ("Open Positions / Trades", f"<= {_al.MAX_OPEN_POSITIONS} open, {_al.MAX_NEW_TRADES_PER_DAY}/day"),
+                ("Stop / Target / Hold", f"{_al.MIN_STOP_PCT:g}-{_al.MAX_STOP_PCT:g}% exact / <={_al.MAX_TARGET_PCT:g}% / <={_al.MAX_HOLD_HOURS / 24:g}d"),
+                ("API Budget", f"${_al.DAILY_BUDGET_USD:g}/day, ${_al.MONTHLY_BUDGET_USD:g}/month"),
+            ):
+                table.add_row(label, val)
+                self._row_specs.append(None)
+            return
+
         # Group header: inserted as a spec-less row so users see the divide
         # between "this strategy's knobs" and "shared risk knobs".
         strategy_only = [s for s in specs if s.config_key in {
@@ -296,7 +322,12 @@ class StrategyConfigScreen(Container):
             self.post_message(self.StrategyToggled(self.state.is_running))
 
     def _strategy_enabled(self) -> bool:
-        return self.state.active_strategy in config.ENABLED_STRATEGIES
+        active = self.state.active_strategy
+        if active == "ai_trader" and getattr(self.state, "mode", "testnet") != "paper":
+            return False
+        if "ai_trader" in config.ENABLED_STRATEGIES and active != "ai_trader":
+            return False
+        return active in config.ENABLED_STRATEGIES
 
     def _sync_start_button(self) -> None:
         enabled = self._strategy_enabled()
@@ -312,6 +343,17 @@ class StrategyConfigScreen(Container):
             notice.update(
                 "Stopped at 30% drawdown from peak equity — run `hyperagent resume` "
                 "to confirm and re-enable entries."
+            )
+            notice.display = True
+        elif self.state.active_strategy == "ai_trader" and getattr(self.state, "mode", "testnet") != "paper":
+            notice.update(
+                "AI Trader is paper mode only — launch with HYPERAGENT_MODE=paper "
+                "HYPERAGENT_ENABLED_STRATEGIES=ai_trader."
+            )
+            notice.display = True
+        elif "ai_trader" in config.ENABLED_STRATEGIES and self.state.active_strategy != "ai_trader":
+            notice.update(
+                "AI Trader is active and must be the only strategy that can open trades."
             )
             notice.display = True
         elif enabled:

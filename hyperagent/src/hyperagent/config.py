@@ -77,6 +77,11 @@ def validate_mode() -> str:
             f"Invalid HYPERAGENT_MODE={MODE!r}. Allowed modes: 'testnet', 'paper' "
             "(mainnet trading is not supported)."
         )
+    if "ai_trader" in ENABLED_STRATEGIES and MODE != "paper":
+        raise ValueError(
+            f"Strategy 'ai_trader' is paper mode only (current HYPERAGENT_MODE={MODE!r}). "
+            "Set HYPERAGENT_MODE=paper or remove 'ai_trader' from HYPERAGENT_ENABLED_STRATEGIES."
+        )
     return MODE
 
 
@@ -116,6 +121,9 @@ if _legacy_testnet_key and not HL_AGENT_PRIVATE_KEY:
 # by app.py after the reconcile modal runs once.
 HL_RECONCILE_ON_BOOT = os.getenv("HL_RECONCILE_ON_BOOT", "") == "1"
 
+# Dedicated Anthropic API key for ai_trader (never falls back to ambient logins).
+HYPERAGENT_ANTHROPIC_API_KEY: str = os.getenv("HYPERAGENT_ANTHROPIC_API_KEY", "").strip()
+
 # Strategies are disabled by default: none made money after costs in replay.
 # Opt in explicitly via HYPERAGENT_ENABLED_STRATEGIES (comma-separated keys).
 KNOWN_STRATEGIES: frozenset[str] = frozenset({
@@ -124,6 +132,7 @@ KNOWN_STRATEGIES: frozenset[str] = frozenset({
     "funding_carry",
     "volatility_breakout",
     "pairs_reversion",
+    "ai_trader",
 })
 
 

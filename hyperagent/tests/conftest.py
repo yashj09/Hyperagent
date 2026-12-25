@@ -13,6 +13,11 @@ for _k in (
     "HL_MAIN_ADDRESS",
     "TESTNET_PRIVATE_KEY",
     "HYPERAGENT_ENABLED_STRATEGIES",
+    "HYPERAGENT_ANTHROPIC_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_BASE_URL",
 ):
     os.environ.pop(_k, None)
 
@@ -44,7 +49,9 @@ def _restore_config():
 
 @pytest.fixture
 def enabled_strategies(monkeypatch):
-    """Enable all known strategies (and the test stub) for tests that need entries."""
+    """Enable classic strategies (and the test stub) for tests that need entries."""
     monkeypatch.setattr(
-        config, "ENABLED_STRATEGIES", config.KNOWN_STRATEGIES | {"stub"}
+        config,
+        "ENABLED_STRATEGIES",
+        (config.KNOWN_STRATEGIES - {"ai_trader"}) | {"stub"},
     )

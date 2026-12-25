@@ -170,11 +170,25 @@ class DecisionRecorder:
         if extra:
             for k, v in extra.items():
                 # Never allow key material to slip into decision records.
-                if "private_key" in k.lower() or "secret" in k.lower():
+                kl = k.lower()
+                if (
+                    "private_key" in kl
+                    or "secret" in kl
+                    or "api_key" in kl
+                    or "auth_token" in kl
+                ):
                     continue
                 entry[k] = v
 
         line = json.dumps(entry, default=_json_default, separators=(",", ":"))
+        # Defense in depth: never let configured private or API keys hit disk.
+        for secret_val in (
+            getattr(config, "HL_AGENT_PRIVATE_KEY", ""),
+            getattr(config, "HYPERAGENT_ANTHROPIC_API_KEY", ""),
+            os.environ.get("HYPERAGENT_ANTHROPIC_API_KEY", ""),
+        ):
+            if secret_val and len(secret_val) >= 8 and secret_val in line:
+                line = line.replace(secret_val, "[REDACTED]")
         with self._lock:
             try:
                 self._append_line(self._path_for(ts), line)
@@ -374,6 +388,16 @@ class ReportResult:
     equity_diff: Optional[float] = None
     positions_match: Optional[bool] = None
     agrees_to_cent: Optional[bool] = None
+    # AI trader metrics (always kept separate from trading account balance)
+    ai_calls: int = 0
+    ai_valid_calls: int = 0
+    ai_failed_calls: int = 0
+    ai_input_tokens: int = 0
+    ai_output_tokens: int = 0
+    ai_cache_creation_tokens: int = 0
+    ai_cache_read_tokens: int = 0
+    ai_total_cost_usd: float = 0.0
+    ai_prompt_versions: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
 
 
@@ -555,6 +579,26 @@ def generate_report(
             tid = str(rec.get("trade_id") or "")
             if tid and pnl is not None:
                 exit_pnls[tid] = exit_pnls.get(tid, 0.0) + float(pnl)
+
+        elif ev == "ai_call":
+            report.ai_calls += 1
+            if rec.get("valid"):
+                report.ai_valid_calls += 1
+            else:
+                report.ai_failed_calls += 1
+            try:
+                report.ai_total_cost_usd += float(rec.get("cost_usd") or 0.0)
+            except (TypeError, ValueError):
+                pass
+            toks = rec.get("tokens") or {}
+            if isinstance(toks, dict):
+                report.ai_input_tokens += int(toks.get("input_tokens") or 0)
+                report.ai_output_tokens += int(toks.get("output_tokens") or 0)
+                report.ai_cache_creation_tokens += int(toks.get("cache_creation_input_tokens") or 0)
+                report.ai_cache_read_tokens += int(toks.get("cache_read_input_tokens") or 0)
+            pv = str(rec.get("prompt_version") or "")
+            if pv and pv not in report.ai_prompt_versions:
+                report.ai_prompt_versions.append(pv)
 
     if starting_balance is None:
         starting_balance = float(config.PAPER_BALANCE) if mode == "paper" else 0.0
@@ -741,6 +785,23 @@ def format_report(report: ReportResult) -> str:
     if report.closed_exits:
         wr = (report.winning_exits / report.closed_exits) * 100.0
         lines.append(f"  Exits: {report.closed_exits} (wins: {report.winning_exits}, {wr:.1f}%)")
+
+    if report.ai_calls > 0:
+        lines.append("")
+        lines.append("AI Trader API usage (separate from trading account):")
+        lines.append(
+            f"  AI calls:            {report.ai_calls} "
+            f"(valid: {report.ai_valid_calls}, failed/invalid: {report.ai_failed_calls})"
+        )
+        lines.append(
+            f"  Tokens:              in={report.ai_input_tokens:,} "
+            f"out={report.ai_output_tokens:,} "
+            f"cache_write={report.ai_cache_creation_tokens:,} "
+            f"cache_read={report.ai_cache_read_tokens:,}"
+        )
+        lines.append(f"  AI API cost:         ${report.ai_total_cost_usd:,.4f} (never mixed into balance)")
+        if report.ai_prompt_versions:
+            lines.append(f"  Prompt versions:     {', '.join(report.ai_prompt_versions)}")
 
     lines.append("")
     if report.mode == "paper" and report.account_file_found:

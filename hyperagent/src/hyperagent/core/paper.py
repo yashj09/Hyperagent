@@ -1885,6 +1885,31 @@ class PaperClient(HyperLiquidClient):
             logger.exception("Paper close_position failed for %s", coin)
             return _failed(str(exc)[:200])
 
+    async def reduce_position(self, coin: str, size: float) -> TradeResult:
+        """Partially close an open position with a reduce-only IOC order."""
+        try:
+            positions, prices = await asyncio.gather(
+                self.get_open_positions(), self.get_exchange_prices()
+            )
+            position = positions.get(coin)
+            if position is None:
+                return _failed(f"No open position for {coin}", already_flat=True)
+            held = abs(position["szi"])
+            req_sz = await asyncio.to_thread(self.format_size, min(float(size), held), coin)
+            if req_sz <= SIZE_EPS:
+                return _failed(f"Reduce size {size} is below one lot of {coin}")
+            is_buy = position["szi"] < 0
+            limit_px = await asyncio.to_thread(
+                self._market_limit, prices, coin, is_buy, EXIT_SLIPPAGE_PCT
+            )
+            return await asyncio.to_thread(
+                self.submit_ioc_order, coin, is_buy, req_sz, limit_px,
+                reduce_only=True,
+            )
+        except Exception as exc:
+            logger.exception("Paper reduce_position failed for %s", coin)
+            return _failed(str(exc)[:200])
+
     async def cancel_all_orders(self, coin: str, oids: Optional[List[int]] = None) -> bool:
         now_ms = self._now_ms()
         with self._lock:

@@ -192,6 +192,7 @@ _ADVICE: Dict[str, Dict[str, Advice]] = {
             "Z-score computation failed — likely insufficient candle history."
         ),
     },
+    "ai_trader": {},
 }
 
 

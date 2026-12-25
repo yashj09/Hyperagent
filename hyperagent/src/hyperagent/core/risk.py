@@ -17,6 +17,11 @@ from collections import Counter
 from typing import Dict, List, Optional, Set, Tuple, Union
 
 from hyperagent import config
+from hyperagent.core.ai_limits import (
+    AI_STRATEGY_KEY,
+    MAX_HOLD_HOURS,
+    check_tighten_stop,
+)
 from hyperagent.core.state import AgentState, ActivePosition, Signal, TradeRecord
 from hyperagent.core.client import TAKER_FEE_RATE, HyperLiquidClient, order_error, order_status
 
@@ -93,6 +98,10 @@ class RiskManager:
 
     @staticmethod
     def _native_stop_price(position: ActivePosition) -> float:
+        # AI trader places exact exchange stops without widening so the 3%
+        # risk-per-trade limit is strictly enforced on the exchange itself.
+        if position.signal and position.signal.strategy == AI_STRATEGY_KEY:
+            return position.stop_loss_price
         sign = 1 if position.side == "long" else -1
         sl_pct = position.signal.stop_loss_pct or config.INITIAL_STOP_PCT
         base = position.stop_loss_price / (1 - sign * sl_pct)
@@ -164,7 +173,12 @@ class RiskManager:
                     continue
                 reason = self._exit_reason(pos)
                 if reason and not self._backing_off(pos, reason):
-                    label = "TAKE-PROFIT" if reason == "take_profit" else "STOP-LOSS"
+                    if reason == "take_profit":
+                        label = "TAKE-PROFIT"
+                    elif reason == "max_hold_time":
+                        label = "TIME-LIMIT"
+                    else:
+                        label = "STOP-LOSS"
                     messages.append(
                         f"[{label} TRIGGERED] {pos.coin} {pos.side.upper()} "
                         f"{reason.replace('_', ' ')} hit @ ${pos.current_price:,.6g}"
@@ -178,7 +192,18 @@ class RiskManager:
         return messages, exits
 
     @staticmethod
-    def _exit_reason(pos: ActivePosition) -> Optional[str]:
+    def _exit_reason(pos: ActivePosition, now: Optional[float] = None) -> Optional[str]:
+        # Hard time limit is enforced in code independently of the AI thread or API.
+        is_ai = bool(pos.signal and pos.signal.strategy == AI_STRATEGY_KEY)
+        max_hold = pos.max_hold_seconds
+        if is_ai:
+            cap = MAX_HOLD_HOURS * 3600.0
+            max_hold = min(max_hold, cap) if max_hold > 0 else cap
+        if max_hold > 0 and pos.entry_time > 0:
+            ts = time.time() if now is None else now
+            if ts - pos.entry_time >= max_hold:
+                return "max_hold_time"
+
         price = pos.current_price
         if price <= 0:
             return None
@@ -349,6 +374,7 @@ class RiskManager:
                     "pnl": pnl,
                     "fees": fee + pos.entry_price * size * TAKER_FEE_RATE,
                     "order_id": result.order_id,
+                    "plan": pos.plan,
                 },
             )
         if self._is_tracked(pos):
@@ -482,6 +508,7 @@ class RiskManager:
                         "pnl": pnl,
                         "fees": fee + pos.entry_price * proven * TAKER_FEE_RATE,
                         "liquidation_penalty": liq_penalty,
+                        "plan": pos.plan,
                     },
                 )
             done.append((proven, price, pnl, ""))
@@ -540,6 +567,7 @@ class RiskManager:
             # positions need closing.
             unsettled=["fee"] * bool(order_id) + ["fills"] * estimated + ["funding"] * closed,
             trade_id=pos.trade_id,
+            plan=pos.plan,
         )
         self.roll_daily()
         with self.state._lock:
@@ -875,6 +903,283 @@ class RiskManager:
     # Price updates & trailing-stop adjustment
     # ------------------------------------------------------------------
 
+    async def tighten_stop(
+        self,
+        pos: ActivePosition,
+        new_stop_price: float,
+        reason: str = "",
+    ) -> Tuple[bool, Optional[str]]:
+        """Move a position's stop strictly towards current price.
+
+        Safety invariant: place the new native stop BEFORE cancelling the old
+        one. There is never a moment without a stop. If placing the new stop
+        fails, the old stop and pos.stop_loss_price remain unchanged.
+        """
+        if not self._is_tracked(pos) or pos.coin in self.state.closing:
+            return False, "position_not_open"
+
+        try:
+            prices = await self.client.get_exchange_prices()
+            current_price = prices.get(pos.coin) or pos.current_price
+        except Exception:
+            current_price = pos.current_price
+
+        try:
+            formatted = self.client.format_price(float(new_stop_price), pos.coin)
+        except Exception as exc:
+            return False, f"invalid_stop_price:{exc}"
+
+        with self.state._lock:
+            if not self._is_tracked(pos) or pos.coin in self.state.closing:
+                return False, "position_not_open"
+            cur_stop = pos.stop_loss_price
+            size = pos.size
+
+        err = check_tighten_stop(pos.side, cur_stop, formatted, current_price)
+        if err:
+            return False, err
+
+        try:
+            open_orders = await self.client.get_open_orders()
+        except Exception as exc:
+            return False, f"open_orders_unavailable:{exc}"
+
+        close_side_code = "A" if pos.side == "long" else "B"
+        old_sl_oids = [
+            int(o["oid"])
+            for o in open_orders
+            if (
+                o.get("coin") == pos.coin
+                and o.get("isTrigger")
+                and o.get("reduceOnly")
+                and o.get("orderType") == "Stop Market"
+                and o.get("side") == close_side_code
+                and o.get("oid") is not None
+            )
+        ]
+
+        # Step 1: place the NEW native stop BEFORE cancelling any existing stop.
+        placed = await self._place_native(pos, formatted, is_tp=False)
+        if placed is not True:
+            return False, "native_stop_placement_failed"
+
+        new_oid: Optional[int] = None
+        tracked_stop = self._native_stops.get(pos.coin)
+        if tracked_stop and tracked_stop[0] is pos:
+            new_oid = tracked_stop[1]
+
+        with self.state._lock:
+            if not self._is_tracked(pos):
+                return False, "position_closed_during_tighten"
+            pos.stop_loss_price = formatted
+
+        # Step 2: cancel ONLY the old stop order IDs (never the new one).
+        to_cancel = [oid for oid in old_sl_oids if oid != new_oid]
+        if to_cancel:
+            try:
+                await self.client.cancel_all_orders(pos.coin, to_cancel)
+            except Exception as exc:
+                logger.warning("Old stop cancel failed after tightening %s: %s", pos.coin, exc)
+                self.state.add_log(
+                    f"[RISK] Tightened stop for {pos.coin} to ${formatted:,.6g} "
+                    f"(warning: old stop cancel failed, sync will clean up)"
+                )
+
+        if self.recorder is not None:
+            self.recorder.record(
+                "stop_tightened",
+                state=self.state,
+                coin=pos.coin,
+                strategy=pos.signal.strategy if pos.signal else None,
+                direction=pos.side.upper(),
+                reason=reason or "tighten_stop",
+                prices={pos.coin: current_price} if current_price > 0 else {},
+                trade_id=pos.trade_id,
+                extra={
+                    "old_stop_price": cur_stop,
+                    "new_stop_price": formatted,
+                    "size": size,
+                    "new_oid": new_oid,
+                },
+            )
+        return True, None
+
+    async def reduce_position(
+        self,
+        pos: ActivePosition,
+        percent: float,
+        tag: str,
+        reason: str,
+    ) -> Tuple[bool, Optional[str]]:
+        """Partially close *percent* (0 < percent < 100) of *pos*, keeping a stop at all times."""
+        if not (0.0 < float(percent) < 100.0):
+            return False, "reduce_percent_out_of_range"
+        if not self._claim(pos):
+            return False, "position_not_open"
+        try:
+            with self.state._lock:
+                orig_size = pos.size
+            try:
+                reduce_size = self.client.format_size(orig_size * (float(percent) / 100.0), pos.coin)
+            except Exception as exc:
+                return False, f"invalid_reduce_size:{exc}"
+            if reduce_size <= SIZE_EPS or (orig_size - reduce_size) <= SIZE_EPS:
+                return False, "reduce_size_invalid"
+
+            try:
+                open_orders = await self.client.get_open_orders()
+            except Exception:
+                open_orders = []
+            close_side_code = "A" if pos.side == "long" else "B"
+            old_sl_oids = [
+                int(o["oid"])
+                for o in open_orders
+                if (
+                    o.get("coin") == pos.coin
+                    and o.get("isTrigger")
+                    and o.get("reduceOnly")
+                    and o.get("orderType") == "Stop Market"
+                    and o.get("side") == close_side_code
+                    and o.get("oid") is not None
+                )
+            ]
+            old_tp_oids = [
+                int(o["oid"])
+                for o in open_orders
+                if (
+                    o.get("coin") == pos.coin
+                    and o.get("isTrigger")
+                    and o.get("reduceOnly")
+                    and o.get("orderType") == "Take Profit Market"
+                    and o.get("side") == close_side_code
+                    and o.get("oid") is not None
+                )
+            ]
+
+            reduce_fn = getattr(self.client, "reduce_position", None)
+            if not callable(reduce_fn):
+                return False, "reduce_not_supported"
+            result = await reduce_fn(pos.coin, reduce_size)
+            if result.already_flat:
+                fills = await self._fills_since_entry(pos)
+                self._settle_exchange_close(pos, pos.size, fills, tag)
+                if not self._is_tracked(pos):
+                    await self._cancel_leftovers(pos.coin)
+                return False, "already_flat"
+            if not result.success:
+                return False, result.error_message or "reduce_failed"
+
+            size = min(result.executed_size, pos.size)
+            fee = result.fee * size / result.executed_size
+            liq_penalty = getattr(result, "liquidation_penalty", 0.0) * size / result.executed_size
+            trade_id = pos.trade_id
+            close_side = "sell" if pos.side == "long" else "buy"
+            pnl = self._book_close(
+                pos, size, result.executed_price, fee, reason,
+                order_id=result.order_id, liquidation_penalty=liq_penalty,
+            )
+            if self.recorder is not None:
+                fill_id = result.fill_id or (
+                    f"reduce:{result.order_id}:{pos.coin}:{size}:{result.executed_price}:{result.timestamp}"
+                    if result.order_id
+                    else f"reduce:{trade_id}:{pos.coin}:{size}:{result.executed_price}:{result.timestamp}"
+                )
+                gross = self._calculate_pnl_values(pos.side, pos.entry_price, result.executed_price, size)
+                self.recorder.record(
+                    "order",
+                    state=self.state,
+                    coin=pos.coin,
+                    strategy=pos.signal.strategy if pos.signal else None,
+                    direction="SHORT" if close_side == "sell" else "LONG",
+                    reason=reason,
+                    prices={pos.coin: result.executed_price},
+                    spread=getattr(result, "spread", None),
+                    trade_id=trade_id,
+                    extra={
+                        "side": close_side,
+                        "size": size,
+                        "reduce_only": True,
+                        "partial_reduce": True,
+                        "order_id": result.order_id,
+                    },
+                )
+                self.recorder.record_fill_once(
+                    fill_id,
+                    coin=pos.coin,
+                    side=close_side,
+                    size=size,
+                    price=result.executed_price,
+                    fee=fee,
+                    closed_pnl=gross,
+                    liquidation_penalty=liq_penalty,
+                    is_entry=False,
+                    order_id=result.order_id,
+                    trade_id=trade_id,
+                    strategy=pos.signal.strategy if pos.signal else None,
+                    direction=pos.side.upper(),
+                    reason=reason,
+                    spread=getattr(result, "spread", None),
+                    state=self.state,
+                    timestamp=result.timestamp,
+                )
+                self.recorder.record(
+                    "exit",
+                    state=self.state,
+                    coin=pos.coin,
+                    strategy=pos.signal.strategy if pos.signal else None,
+                    direction=pos.side.upper(),
+                    reason=reason,
+                    prices={pos.coin: result.executed_price},
+                    spread=getattr(result, "spread", None),
+                    trade_id=trade_id,
+                    extra={
+                        "entry_price": pos.entry_price,
+                        "exit_price": result.executed_price,
+                        "size": size,
+                        "pnl": pnl,
+                        "fees": fee + pos.entry_price * size * TAKER_FEE_RATE,
+                        "order_id": result.order_id,
+                        "partial_reduce": True,
+                        "plan": pos.plan,
+                    },
+                )
+
+            if self._is_tracked(pos) and pos.size > SIZE_EPS:
+                # Replace stops for the new smaller size: place NEW before cancelling OLD.
+                new_sl_ok = await self._place_native_stop(pos)
+                if new_sl_ok is True:
+                    tracked_stop = self._native_stops.get(pos.coin)
+                    new_sl_oid = tracked_stop[1] if (tracked_stop and tracked_stop[0] is pos) else None
+                    to_cancel = [oid for oid in old_sl_oids if oid != new_sl_oid]
+                    if to_cancel:
+                        try:
+                            await self.client.cancel_all_orders(pos.coin, to_cancel)
+                        except Exception:
+                            logger.warning("Old SL cancel failed after reducing %s", pos.coin)
+                if pos.take_profit_price > 0:
+                    new_tp_ok = await self._place_native(pos, pos.take_profit_price, is_tp=True)
+                    if new_tp_ok is True and old_tp_oids:
+                        try:
+                            await self.client.cancel_all_orders(pos.coin, old_tp_oids)
+                        except Exception:
+                            logger.warning("Old TP cancel failed after reducing %s", pos.coin)
+                self.state.add_log(
+                    f"[{tag}] Reduced {pos.coin} {pos.side.upper()} by {size:g} "
+                    f"@ ${result.executed_price:,.6g} (remaining={pos.size:g}, PnL=${pnl:+.2f})"
+                )
+            else:
+                await self._cancel_leftovers(pos.coin)
+                self.state.add_log(
+                    f"[{tag}] Reduced {pos.coin} {pos.side.upper()} to flat "
+                    f"@ ${result.executed_price:,.6g} (PnL=${pnl:+.2f})"
+                )
+            return True, None
+        except Exception as exc:
+            logger.exception("Failed to reduce position %s", pos.coin)
+            return False, str(exc)
+        finally:
+            self._release(pos)
+
     def update_position_prices(self, prices: Dict[str, float]):
         with self.state._lock:
             for pos in self.state.positions:
@@ -883,6 +1188,13 @@ class RiskManager:
                     continue
 
                 pos.current_price = new_price
+
+                # AI trader uses exact fixed stops (tightened only explicitly),
+                # never an automatic trailing stop.
+                if pos.signal and pos.signal.strategy == AI_STRATEGY_KEY:
+                    pos.trailing_stop_price = 0.0
+                    pos.unrealized_pnl = self._calculate_pnl(pos, new_price)
+                    continue
 
                 trail_pct = config.TRAILING_STOP_PCT
                 if pos.signal and pos.signal.trailing_stop_pct:

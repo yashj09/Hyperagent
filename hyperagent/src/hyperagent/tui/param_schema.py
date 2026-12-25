@@ -287,11 +287,14 @@ STRATEGY_SPECS: Dict[str, List[ParamSpec]] = {
     "funding_carry": FUNDING_SPECS,
     "volatility_breakout": BREAKOUT_SPECS,
     "pairs_reversion": PAIRS_SPECS,
+    "ai_trader": [],
 }
 
 
 def get_specs_for(strategy: str) -> List[ParamSpec]:
     """Return strategy-specific specs followed by shared risk specs."""
+    if strategy == "ai_trader":
+        return []
     strategy_specs = STRATEGY_SPECS.get(strategy, [])
     return list(strategy_specs) + RISK_SPECS
 

@@ -35,6 +35,10 @@ class Signal:
     # Open-time (ms) of the closed candle this signal came from. One bar may
     # open at most one trade per coin; None for non-candle strategies.
     bar_ts: Optional[int] = None
+    # AI trader position context (empty/0 for classic strategies).
+    plan: str = ""
+    max_hold_seconds: float = 0.0
+    prompt_version: str = ""
 
 
 @dataclass
@@ -59,6 +63,7 @@ class TradeRecord:
     # or "fills" (nothing proves this close yet).
     unsettled: List[str] = field(default_factory=list)
     trade_id: str = ""      # links entry records to exit records
+    plan: str = ""          # AI trader entry plan linked to this trade
 
 
 @dataclass
@@ -78,6 +83,8 @@ class ActivePosition:
     # Echoed from signal.pair_id on open. None for standalone positions.
     pair_id: Optional[str] = None
     trade_id: str = ""      # links entry records to exit records
+    plan: str = ""          # AI trader plan for this open position
+    max_hold_seconds: float = 0.0  # enforced in code independently of AI
 
 
 @dataclass
@@ -205,8 +212,13 @@ class AgentState:
     account_value: float = 0.0
     available_margin: float = 0.0
     equity_updated: float = 0.0  # monotonic timestamp of last fresh equity read
+    equity_updated_wall: float = 0.0  # wall-clock timestamp of last fresh equity read
+    prices_updated_wall: float = 0.0  # wall-clock timestamp of last fresh price read
     mode: str = "testnet"
     paper_starting_balance: float = 0.0
+
+    # AI trader live dashboard snapshot (atomically replaced by AI worker)
+    ai_status: Optional[Dict[str, object]] = None
 
     # Peak drawdown limits (both modes; persisted)
     peak_equity: float = 0.0

@@ -25,6 +25,25 @@ from textual.binding import Binding
 from textual import work
 
 from hyperagent import config
+from hyperagent.core.ai_limits import (
+    AI_STRATEGY_KEY,
+    MAX_ANSWER_AGE_SEC,
+    MAX_COIN_LEVERAGE,
+    MAX_HOLD_HOURS,
+    MAX_PRICE_MOVE_PCT,
+    MAX_STOP_PCT,
+    MAX_TOTAL_LEVERAGE,
+    MIN_ORDER_NOTIONAL_USD,
+    MIN_STOP_PCT,
+    CloseAction,
+    OpenAction,
+    ReduceAction,
+    TightenStopAction,
+    check_open_action,
+    check_trade_risk,
+    validate_paper_mode,
+)
+from hyperagent.core.ai_trader import AITrader, ExecutionCallbacks
 from hyperagent.core.state import ActivePosition, AgentState, PendingEntry, Signal
 from hyperagent.core.client import HyperLiquidClient, TradeResult
 from hyperagent.core.paper import PaperClient
@@ -32,7 +51,7 @@ from hyperagent.core.risk import MIN_ORDER_USD, RiskManager
 from hyperagent.core.regime import RegimeDetector
 from hyperagent.core.candle_cache import CandleCache
 from hyperagent.core.store import (
-    account_address, load_state, lock_state, paper_account_path, save_state, state_path,
+    account_address, ai_state_path, load_state, lock_state, paper_account_path, save_state, state_path,
 )
 from hyperagent.core.records import DecisionRecorder, format_report, generate_report, list_record_files
 from hyperagent.strategies.base import BaseStrategy
@@ -162,6 +181,22 @@ class HyperAgentApp(App):
             "volatility_breakout": VolatilityBreakoutStrategy(self.client.info, self.candle_cache),
             "pairs_reversion": PairsReversionStrategy(self.client.info, self.candle_cache),
         }
+        # AI trader is strictly paper mode only.
+        self.ai_trader: Optional[AITrader] = None
+        if config.MODE == "paper":
+            self.ai_trader = AITrader(
+                client=self.client,
+                state=self.state,
+                risk=self.risk,
+                candle_cache=self.candle_cache,
+                recorder=self.recorder,
+                callbacks=self._ai_callbacks(),
+                mode=config.MODE,
+            )
+            if AI_STRATEGY_KEY in config.ENABLED_STRATEGIES:
+                self.state.active_strategy = AI_STRATEGY_KEY
+        elif AI_STRATEGY_KEY in config.ENABLED_STRATEGIES:
+            raise ValueError("ai_trader is paper mode only.")
         # Timestamp of the last "Silent for Nm — see Tuning suggestions"
         # log line. We re-emit every SUGGESTIONS_REPEAT_INTERVAL_SEC while
         # the strategy stays silent so users who missed the first line
@@ -213,6 +248,8 @@ class HyperAgentApp(App):
         self.run_stop_loss_monitor()
         self.run_regime_detector()
         self.run_account_sync()
+        if config.MODE == "paper" and self.ai_trader is not None:
+            self.run_ai_trader()
 
         # Periodic UI refresh
         self.set_interval(
@@ -245,6 +282,8 @@ class HyperAgentApp(App):
         # Also reached when the app exits without action_quit (e.g. a crash);
         # the worker threads would otherwise keep the process alive.
         self._shutting_down = True
+        if self.ai_trader is not None:
+            self.ai_trader.notify_shutdown()
         close_fn = getattr(self.client, "close", None)
         if callable(close_fn):
             close_fn()
@@ -264,6 +303,8 @@ class HyperAgentApp(App):
         promptly instead of hanging until Ctrl-C.
         """
         self._shutting_down = True
+        if self.ai_trader is not None:
+            self.ai_trader.notify_shutdown()
         self.exit()
 
     def _interruptible_sleep(self, seconds: float, step: float = 1.0) -> None:
@@ -393,11 +434,15 @@ class HyperAgentApp(App):
                 # funding, or its strategy could never close it.
                 wanted = set(config.MONITORED_ASSETS)
                 wanted |= {p.coin for p in list(self.state.positions)}
+                if self.ai_trader is not None:
+                    wanted |= set(self.ai_trader.universe.get_coins())
                 self.state.prices = {
                     coin: price
                     for coin, price in (prices or self.state.prices).items()
                     if coin in wanted
                 }
+                if prices:
+                    self.state.prices_updated_wall = time.time()
 
                 # Other failures than a rate limit (SDK shape change, malformed
                 # response) must not kill the price loop, nor stay invisible.
@@ -464,6 +509,10 @@ class HyperAgentApp(App):
                     self._run_strategy_exits()
 
                 strategy_name = self.state.active_strategy
+                # When ai_trader is enabled, it must be the only strategy that can open trades.
+                if AI_STRATEGY_KEY in config.ENABLED_STRATEGIES or strategy_name == AI_STRATEGY_KEY:
+                    self._interruptible_sleep(1)
+                    continue
                 strategy = self.strategies.get(strategy_name)
                 if (
                     not self.state.is_running
@@ -644,6 +693,15 @@ class HyperAgentApp(App):
 
     def _entry_blocker(self, signal: Signal) -> Optional[str]:
         """Return why this signal must not be traded, or None."""
+        if AI_STRATEGY_KEY in config.ENABLED_STRATEGIES and signal.strategy != AI_STRATEGY_KEY:
+            return "ai_trader_exclusive"
+        if signal.strategy == AI_STRATEGY_KEY:
+            if (
+                config.MODE != "paper"
+                or self.state.mode != "paper"
+                or getattr(self.client, "exchange", None) is not None
+            ):
+                return "not_paper_mode"
         if signal.strategy not in config.ENABLED_STRATEGIES:
             return "strategy_disabled"
         if not self.state.is_running or self._shutting_down:
@@ -670,6 +728,7 @@ class HyperAgentApp(App):
                 for t in self.state.positions + self.state.trade_history
             }
 
+        is_ai = signal.strategy == AI_STRATEGY_KEY
         for coin, direction in legs:
             if coin in unmanaged:
                 return "untracked_position"
@@ -677,20 +736,26 @@ class HyperAgentApp(App):
                 return "not_tradeable"
             if coin in open_coins:
                 return "duplicate_coin"
-            if signal.bar_ts is not None and (coin, signal.bar_ts) in traded_bars:
-                return "bar_already_traded"
-            if not self.risk.is_cooled_down(coin):
+            if coin in self.state.closing or self.risk._unproven(coin):
                 return "cooldown"
-            if not self.risk.check_correlation_guard(coin, direction):
-                return "correlation"
+            if not is_ai:
+                if signal.bar_ts is not None and (coin, signal.bar_ts) in traded_bars:
+                    return "bar_already_traded"
+                if not self.risk.is_cooled_down(coin):
+                    return "cooldown"
+                if not self.risk.check_correlation_guard(coin, direction):
+                    return "correlation"
+
+        drawdown_block = self.risk.check_drawdown_limits()
+        if drawdown_block:
+            return drawdown_block
+        if is_ai:
+            return None
 
         if len(open_coins) + len(legs) > config.MAX_CONCURRENT_POSITIONS:
             return "max_positions"
         if not self.risk.check_net_directional(signal.direction):
             return "net_directional"
-        drawdown_block = self.risk.check_drawdown_limits()
-        if drawdown_block:
-            return drawdown_block
         if not self.risk.check_daily_limits():
             return "daily_loss_or_maxpos"
         return None
@@ -790,8 +855,24 @@ class HyperAgentApp(App):
             else:
                 if not self.state.is_running or self._shutting_down:
                     return "stopped"
-                if abs(time.time() - signal.timestamp) > MAX_SIGNAL_AGE:
+                now_ts = (
+                    self.ai_trader._now()
+                    if (signal.strategy == AI_STRATEGY_KEY and self.ai_trader is not None)
+                    else time.time()
+                )
+                max_age = MAX_ANSWER_AGE_SEC if signal.strategy == AI_STRATEGY_KEY else MAX_SIGNAL_AGE
+                if abs(now_ts - signal.timestamp) > max_age:
                     return "signal_too_old"
+            order_extra = {
+                "side": "buy" if signal.direction == "LONG" else "sell",
+                "size": size,
+                "cloid": cloid,
+                "is_entry": True,
+            }
+            if signal.plan:
+                order_extra["plan"] = signal.plan
+            if signal.prompt_version:
+                order_extra["prompt_version"] = signal.prompt_version
             if not self.recorder.record(
                 "order",
                 state=self.state,
@@ -801,7 +882,7 @@ class HyperAgentApp(App):
                 score=signal.score,
                 reason=signal.reason,
                 trade_id=entry.trade_id,
-                extra={"side": "buy" if signal.direction == "LONG" else "sell", "size": size, "cloid": cloid, "is_entry": True},
+                extra=order_extra,
             ):
                 return "records_unavailable"
             return None
@@ -872,11 +953,23 @@ class HyperAgentApp(App):
         tp_pct = signal.take_profit_pct or config.TAKE_PROFIT_PCT
         trail_pct = signal.trailing_stop_pct or config.TRAILING_STOP_PCT
         sign = 1 if is_long else -1
+        is_ai = signal.strategy == AI_STRATEGY_KEY
+        fmt_px = getattr(self.client, "format_price", None)
+        raw_sl = entry_price * (1 - sign * sl_pct)
         if entry.is_hedge:
             # A hedge leg has no profit target of its own.
             tp_price = entry_price * (2 if is_long else 0.5)
         else:
-            tp_price = entry_price * (1 + sign * tp_pct)
+            raw_tp = entry_price * (1 + sign * tp_pct)
+            tp_price = fmt_px(raw_tp, signal.coin) if (is_ai and callable(fmt_px)) else raw_tp
+
+        sl_price = fmt_px(raw_sl, signal.coin) if (is_ai and callable(fmt_px)) else raw_sl
+        trail_price = 0.0 if is_ai else entry_price * (1 - sign * trail_pct)
+        max_hold_sec = (
+            min(signal.max_hold_seconds, MAX_HOLD_HOURS * 3600.0)
+            if signal.max_hold_seconds > 0
+            else (MAX_HOLD_HOURS * 3600.0 if is_ai else 0.0)
+        )
 
         trade_id = entry.trade_id or entry.cloid
         position = ActivePosition(
@@ -885,9 +978,9 @@ class HyperAgentApp(App):
             entry_price=entry_price,
             current_price=entry_price,
             size=result.executed_size,
-            stop_loss_price=entry_price * (1 - sign * sl_pct),
+            stop_loss_price=sl_price,
             take_profit_price=tp_price,
-            trailing_stop_price=entry_price * (1 - sign * trail_pct),
+            trailing_stop_price=trail_price,
             high_water_mark=entry_price,
             signal=signal,
             # A fill that was looked up has the exchange's time, right even if our
@@ -895,6 +988,8 @@ class HyperAgentApp(App):
             entry_time=min(entry.created_at, result.timestamp),
             pair_id=signal.pair_id,
             trade_id=trade_id,
+            plan=signal.plan,
+            max_hold_seconds=max_hold_sec,
         )
         self.recorder.record_fill_once(
             result.fill_id or f"entry:{result.order_id or entry.cloid}",
@@ -1040,7 +1135,8 @@ class HyperAgentApp(App):
                 tuple(state.last_trade_time.items()),
                 tuple(
                     (p.coin, p.side, p.size, p.entry_price, p.stop_loss_price,
-                     p.take_profit_price, p.trailing_stop_price, p.high_water_mark)
+                     p.take_profit_price, p.trailing_stop_price, p.high_water_mark,
+                     p.plan, p.max_hold_seconds)
                     for p in state.positions
                 ),
                 tuple(e.cloid for e in state.pending_entries),
@@ -1129,6 +1225,220 @@ class HyperAgentApp(App):
                 f"{MAX_PRICE_OUTAGE}s{error} — software stops are BLIND, only native "
                 "exchange stops protect these positions"
             )
+
+    # ------------------------------------------------------------------
+    # AI Trader worker & callbacks (paper mode only)
+    # ------------------------------------------------------------------
+
+    def _ai_callbacks(self) -> ExecutionCallbacks:
+        return ExecutionCallbacks(
+            execute_open=self._ai_execute_open,
+            execute_close=self._ai_execute_close,
+            execute_reduce=self._ai_execute_reduce,
+            execute_tighten_stop=self._ai_execute_tighten_stop,
+        )
+
+    @work(exclusive=True, thread=True, group="ai_trader")
+    def run_ai_trader(self) -> None:
+        """Own worker thread for hourly AI trader decisions (paper mode only)."""
+        if config.MODE != "paper" or self.state.mode != "paper" or self.ai_trader is None:
+            return
+        self.state.add_log("[AI] AI trader worker started (paper mode only)")
+        while not self._shutting_down:
+            try:
+                # Refresh the weekly top-15 coin list outside the decision cycle.
+                if self.ai_trader.universe.needs_refresh(self.ai_trader._now()):
+                    self.ai_trader.refresh_universe_if_needed()
+                if (
+                    self.state.is_running
+                    and self.state.active_strategy == AI_STRATEGY_KEY
+                    and AI_STRATEGY_KEY in config.ENABLED_STRATEGIES
+                    and config.MODE == "paper"
+                    and self.state.mode == "paper"
+                ):
+                    outcome = self.ai_trader.run_scheduled_if_due()
+                    if outcome is not None and outcome.skipped_reason in (
+                        "prices_stale", "funding_stale", "equity_stale", "equity_missing"
+                    ):
+                        self._interruptible_sleep(30)
+                        continue
+                self.ai_trader.publish_status()
+            except Exception as exc:
+                self.state.add_log(f"[AI] Worker error: {exc}")
+                logger.exception("AI trader worker error")
+            self._interruptible_sleep(5)
+
+    def _ai_execute_open(
+        self,
+        action: OpenAction,
+        snapshot_time: float,
+        answer_time: float,
+        snapshot_prices: Dict[str, float],
+        prompt_version: str,
+    ) -> Tuple[bool, Optional[str], str]:
+        if (
+            config.MODE != "paper"
+            or self.state.mode != "paper"
+            or getattr(self.client, "exchange", None) is not None
+            or self.ai_trader is None
+        ):
+            return False, "not_paper_mode", ""
+
+        sig = Signal(
+            coin=action.coin,
+            direction="LONG" if action.side == "long" else "SHORT",
+            strategy=AI_STRATEGY_KEY,
+            score=100.0,
+            confidence=action.confidence.upper(),
+            reason=action.plan,
+            timestamp=min(snapshot_time, answer_time),
+            stop_loss_pct=action.stop_pct / 100.0,
+            take_profit_pct=action.target_pct / 100.0,
+            trailing_stop_pct=0.0,
+            plan=action.plan,
+            max_hold_seconds=min(action.max_hold_hours, MAX_HOLD_HOURS) * 3600.0,
+            prompt_version=prompt_version,
+        )
+
+        if not self._order_lock.acquire(timeout=10):
+            return False, "sync_in_progress", ""
+        try:
+            blocker = self._entry_blocker(sig)
+            if blocker:
+                return False, blocker, ""
+
+            prices = asyncio.run(self.client.get_exchange_prices())
+            price = prices.get(action.coin, 0.0)
+            snap_px = snapshot_prices.get(action.coin, 0.0)
+            if price <= 0 or snap_px <= 0:
+                return False, "no_price", ""
+            if abs(price - snap_px) / snap_px > MAX_PRICE_MOVE_PCT + 1e-12:
+                return False, "price_moved", ""
+
+            equity = self.state.account_value
+            if equity <= 0:
+                return False, "equity_unknown", ""
+
+            # Re-verify every limit against live state inside _order_lock.
+            tradeable = set(asyncio.run(self.client.tradeable_coins()))
+            ctx = self.ai_trader._live_eval_context(
+                snapshot_time=snapshot_time,
+                answer_time=answer_time,
+                snapshot_prices=snapshot_prices,
+                current_prices=prices,
+                tradeable=tradeable,
+            )
+            decision = check_open_action(
+                action,
+                mode=ctx.mode,
+                now=ctx.now,
+                snapshot_time=ctx.snapshot_time,
+                answer_time=ctx.answer_time,
+                equity=ctx.equity,
+                peak_equity=ctx.peak_equity,
+                day_start_equity=ctx.day_start_equity,
+                drawdown_stopped=ctx.drawdown_stopped,
+                drawdown_mode=ctx.drawdown_mode,
+                opened_today=ctx.opened_today,
+                consecutive_failures=ctx.consecutive_failures,
+                allowed_coins=ctx.allowed_coins,
+                tradeable_coins=ctx.tradeable_coins,
+                unmanaged_coins=ctx.unmanaged_coins,
+                closing_coins=ctx.closing_coins,
+                open_positions=ctx.positions,
+                untracked_notional=ctx.untracked_notional,
+                snapshot_prices=ctx.snapshot_prices,
+                current_prices=ctx.current_prices,
+                ai_state_error=ctx.ai_state_error,
+            )
+            if not decision.accepted or not decision.computed_notional_usd:
+                return False, decision.reason or "limit_refused", ""
+
+            size = self.client.format_size(decision.computed_notional_usd / price, action.coin)
+            if size <= 0:
+                return False, "size_below_min", ""
+            actual_notional = size * price
+            if actual_notional < MIN_ORDER_NOTIONAL_USD - 1e-9:
+                return False, "below_min_order_notional", ""
+            if actual_notional > equity * MAX_COIN_LEVERAGE + 1e-9:
+                return False, "coin_leverage_limit", ""
+
+            existing_notional = sum(
+                p.size * (prices.get(p.coin) or p.current_price or p.entry_price)
+                for p in list(self.state.positions)
+            ) + max(0.0, float(self.state.untracked_notional))
+            if existing_notional + actual_notional > equity * MAX_TOTAL_LEVERAGE + 1e-9:
+                return False, "total_leverage_limit", ""
+
+            # Verify formatted exact stop still respects [1%, 8%] and 3% risk limit.
+            sign = 1.0 if action.side == "long" else -1.0
+            fmt_px = getattr(self.client, "format_price", None)
+            raw_stop = price * (1.0 - sign * (action.stop_pct / 100.0))
+            fmt_stop = fmt_px(raw_stop, action.coin) if callable(fmt_px) else raw_stop
+            actual_stop_pct = abs(price - fmt_stop) / price * 100.0
+            if not (MIN_STOP_PCT - 1e-9 <= actual_stop_pct <= MAX_STOP_PCT + 1e-9):
+                return False, "stop_out_of_range", ""
+            risk_ok, _, _ = check_trade_risk(equity, actual_notional, actual_stop_pct)
+            if not risk_ok:
+                return False, "risk_per_trade_limit", ""
+
+            pos = self._open_leg(sig, size)
+            self._persist()
+            if pos is not None and self._is_open(pos):
+                return True, None, pos.trade_id
+            return False, "order_failed", ""
+        except Exception as exc:
+            logger.exception("AI open failed for %s", action.coin)
+            return False, f"open_error:{str(exc)[:100]}", ""
+        finally:
+            self._order_lock.release()
+
+    def _ai_execute_close(self, action: CloseAction) -> Tuple[bool, Optional[str]]:
+        with self.state._lock:
+            pos = next((p for p in self.state.positions if p.coin == action.coin), None)
+        if pos is None:
+            return False, "no_open_position"
+        try:
+            msgs = asyncio.run(
+                self.risk.close_positions([pos], "AI", f"ai_close:{action.reason[:60]}")
+            )
+            for m in msgs:
+                self.state.add_log(m)
+            self._persist()
+            return (not self._is_open(pos)), (None if not self._is_open(pos) else "close_incomplete")
+        except Exception as exc:
+            logger.exception("AI close failed for %s", action.coin)
+            return False, f"close_error:{str(exc)[:100]}"
+
+    def _ai_execute_reduce(self, action: ReduceAction) -> Tuple[bool, Optional[str]]:
+        with self.state._lock:
+            pos = next((p for p in self.state.positions if p.coin == action.coin), None)
+        if pos is None:
+            return False, "no_open_position"
+        try:
+            ok, err = asyncio.run(
+                self.risk.reduce_position(pos, action.percent, "AI", f"ai_reduce:{action.reason[:60]}")
+            )
+            self._persist()
+            return ok, err
+        except Exception as exc:
+            logger.exception("AI reduce failed for %s", action.coin)
+            return False, f"reduce_error:{str(exc)[:100]}"
+
+    def _ai_execute_tighten_stop(self, action: TightenStopAction) -> Tuple[bool, Optional[str]]:
+        with self.state._lock:
+            pos = next((p for p in self.state.positions if p.coin == action.coin), None)
+        if pos is None:
+            return False, "no_open_position"
+        try:
+            ok, err = asyncio.run(
+                self.risk.tighten_stop(pos, action.new_stop_price, reason=action.reason)
+            )
+            self._persist()
+            return ok, err
+        except Exception as exc:
+            logger.exception("AI tighten_stop failed for %s", action.coin)
+            return False, f"tighten_stop_error:{str(exc)[:100]}"
 
     @work(exclusive=True, thread=True, group="regime")
     def run_regime_detector(self):
@@ -1291,7 +1601,11 @@ class HyperAgentApp(App):
         self.state.account_value = equity
         self.state.available_margin = available
         self.state.equity_updated = time.monotonic() if equity > 0 else 0.0
+        self.state.equity_updated_wall = time.time() if equity > 0 else 0.0
         self.state.equity_history.append((time.time(), equity))
+        if self.ai_trader is not None and equity > 0:
+            self.ai_trader.ai_state.roll_day(self.ai_trader._now(), equity, equity_fresh=True)
+            self.ai_trader.publish_status()
 
         transition, should_stop = self.risk.update_peak_drawdown()
         if transition:
@@ -1521,8 +1835,12 @@ class HyperAgentApp(App):
         """React to Start/Stop button."""
         if event.running:
             self.state.add_log("[STRATEGY] Agent started by user")
+            if self.ai_trader is not None:
+                self.ai_trader.notify_started()
         else:
             self.state.add_log("[STRATEGY] Agent stopped by user")
+            if self.ai_trader is not None:
+                self.ai_trader.notify_stopped()
         # Both transitions reset coaching — on Start we want a fresh
         # streak counter; on Stop we want the badge/panels to clear.
         self._reset_coaching_state()
@@ -1666,6 +1984,105 @@ def _cmd_report() -> None:
         raise SystemExit(1)
 
 
+def _cmd_ai_check(do_call: bool = False) -> None:
+    """Build real AI trader input, report size & max cost; optionally run one dry-run call."""
+    import json as _json
+    import shutil as _shutil
+    import tempfile as _tempfile
+
+    try:
+        validate_paper_mode(config.MODE)
+    except ValueError as exc:
+        print(str(exc))
+        raise SystemExit(1)
+
+    sf = state_path()
+    af = paper_account_path(sf)
+    state = AgentState(mode="paper")
+    load_state(state, sf)
+
+    # Use a temporary copy of paper-account.json so `ai-check` NEVER modifies
+    # the real paper account or trades anything.
+    with _tempfile.TemporaryDirectory(prefix="hyperagent-ai-check-") as td:
+        tmp_acct = Path(td) / "paper-account.json"
+        if af.is_file():
+            _shutil.copy2(af, tmp_acct)
+        with PaperClient(account_path=tmp_acct) as client:
+            recorder = DecisionRecorder(mode="paper", state_file=sf)
+            risk = RiskManager(client, state, recorder=recorder)
+            candles = CandleCache(client.info)
+            trader = AITrader(
+                client=client,
+                state=state,
+                risk=risk,
+                candle_cache=candles,
+                recorder=recorder,
+                state_file=sf,
+                mode="paper",
+                read_only_state=True,
+            )
+            preview = trader.dry_run_check(do_call=False, refresh_market_data=True)
+            if not preview.get("ok"):
+                print(f"AI check cannot build valid input: {preview.get('skip_reason')}")
+                raise SystemExit(1)
+
+            print("AI Trader Input Check (PAPER mode)")
+            print(f"  Prompt version:   {preview['prompt_version']}")
+            print(f"  Model / Effort:   {preview['model']} / {preview['effort']} (max_tokens={preview['max_tokens']})")
+            print(
+                f"  Input size:       {preview['input_chars']:,} chars "
+                f"({preview['input_bytes']:,} bytes) | est. ~{preview['estimated_input_tokens']:,} tokens"
+            )
+            print(
+                f"  Timing:           build={preview['build_duration_sec']:.2f}s | "
+                f"price_to_ready={preview['price_to_ready_sec']:.2f}s"
+            )
+            print(f"  Max call cost:    ${preview['worst_case_cost_usd']:.4f} (input + full max_tokens)")
+            print(
+                f"  API spend so far: today=${preview['spend_today_usd']:.4f} | "
+                f"month=${preview['spend_month_usd']:.4f} | "
+                f"budget_ok={'YES' if preview['budget_ok'] else 'NO (' + str(preview['budget_reason']) + ')'}"
+            )
+            print("")
+            print("--- INPUT ---")
+            print(preview["user_message"])
+            print("--- END INPUT ---")
+
+            if not do_call:
+                print("\nDry inspection only: no Claude API call was made and no trades were placed.")
+                return
+
+            if not preview["budget_ok"]:
+                print(f"\nBlocked by spending limit: {preview['budget_reason']}")
+                raise SystemExit(1)
+
+            if not _confirm_cli(
+                f"Make ONE real {preview['model']} API call (max cost ${preview['worst_case_cost_usd']:.4f}, NO trades placed)?"
+            ):
+                print("Cancelled. No API call made.")
+                return
+
+            result = trader.dry_run_check(do_call=True, refresh_market_data=True)
+            meta = result.get("call_meta") or {}
+            print("\n--- CLAUDE RESPONSE ---")
+            print(f"  Request ID:  {meta.get('request_id')}")
+            print(f"  Stop reason: {meta.get('stop_reason')}")
+            print(f"  Valid:       {result.get('valid')}")
+            if meta.get("error"):
+                print(f"  Error:       {meta.get('error')}")
+            print(f"  Cost USD:    ${meta.get('cost_usd', 0.0):.4f}")
+            print(f"  Tokens:      {meta.get('tokens')}")
+            print(_json.dumps(meta.get("raw_answer"), indent=2))
+            print("\n--- SIMULATED ACTION OUTCOMES (NO TRADES PLACED) ---")
+            sims = result.get("simulated_decisions") or []
+            if not sims:
+                print("  (no actions)")
+            for item in sims:
+                act = item["action"]
+                verdict = "WOULD EXECUTE" if item["accepted"] else f"WOULD REFUSE ({item['reason']})"
+                print(f"  - {act.get('type')} {act.get('coin')}: {verdict}")
+
+
 def _cmd_resume() -> None:
     instance_lock = lock_state()
     if instance_lock is None:
@@ -1755,7 +2172,9 @@ def _cmd_paper_reset() -> None:
         raise SystemExit(1)
 
     try:
-        candidates = [p for p in (p_state, p_acct) if p.is_file()]
+        # The AI's memory belongs to the old account. Its spending does not: the
+        # API budget keeps counting.
+        candidates = [p for p in (p_state, p_acct, ai_state_path(p_state)) if p.is_file()]
         candidates += list_record_files("paper", state_file=p_state)
         if not candidates:
             print("No paper trading files found to archive.")
@@ -1808,6 +2227,9 @@ def main() -> None:
         return
     if cmd == "paper-reset":
         _cmd_paper_reset()
+        return
+    if cmd == "ai-check":
+        _cmd_ai_check(do_call="--call" in sys.argv[2:])
         return
 
     # Held until the process ends. Before the wizard, which edits the

@@ -229,9 +229,46 @@ HYPERAGENT_MODE=paper HYPERAGENT_ENABLED_STRATEGIES=momentum hyperagent
 |---------|-------------|
 | `hyperagent` | Launch the TUI (testnet by default, or paper with `HYPERAGENT_MODE=paper`) |
 | `hyperagent setup` | Run the testnet agent-wallet setup wizard |
-| `hyperagent report` | Recompute balance and PnL from monthly JSONL decision records and check agreement to the cent |
+| `hyperagent report` | Recompute balance and PnL from monthly JSONL decision records (with AI API cost shown separately) and check agreement to the cent |
 | `hyperagent resume` | Clear a 30% peak drawdown stop after confirmation and reset peak equity to current equity |
-| `hyperagent paper-reset` | Archive paper state, paper account, and paper decision records after confirmation |
+| `hyperagent paper-reset` | Archive paper state, paper account, decision records and the AI trader's memory after confirmation (its API spending keeps counting) |
+| `hyperagent ai-check` | Paper mode only: build the real AI trader input, print its size and worst-case cost without calling Claude. Add `--call` (asks confirmation) to run one dry-run call and show what each action would do without trading |
+
+## AI Trader (Paper Only — Experimental)
+
+> **Experimental testbed — not financial or trading advice.** AI Trader has no proven edge and is restricted strictly to `HYPERAGENT_MODE=paper`. No setting can enable it on testnet or mainnet.
+
+### What it does
+- **Claude decides; code enforces.** Once an hour at a fixed minute (only while started), `claude-opus-5-6` receives the current paper account state, live mainnet market metrics for the top 15 Hyperliquid perps by 7-day traded value (refreshed weekly), open positions with their written plans, recent refusals, past lessons, and recent closed trades, and returns a structured JSON decision (`open`, `close`, `reduce`, `tighten_stop`, or do nothing).
+- **Hard guardrails in code (`core/ai_limits.py`).** Every answer is checked in code and anything outside a limit is **refused, never adjusted**, recorded, and shown to Claude next time:
+  - Peak drawdown: 15% pauses new opens; 30% closes all positions until `hyperagent resume`.
+  - UTC day loss: 6% of 00:00 UTC equity (open positions included, saved to disk) pauses new opens.
+  - Risk per trade: at most 3% of equity lost at the stop, including both 0.045% taker fees and 0.2% slippage.
+  - Leverage & count: at most 2x equity total, 1x per coin, 3 concurrent positions, and 6 opened trades per UTC day (persisted across restarts).
+  - Stops, targets & time: stops 1%–8% from entry placed at that exact price on the paper exchange (no widening, no trailing stop); stops may only tighten towards price (new stop placed before old stop cancelled); target at most 50%; max holding time 7 days, enforced by code even when Claude is unreachable.
+  - Freshness & reliability: inputs older than 2 minutes skip the call; opens are ignored if the answer is older than 2 minutes or price moved over 0.5%; 3 failed or invalid answers in a row pause opens until a valid answer arrives.
+- **Exclusive when active.** When `ai_trader` is enabled, it is the only strategy allowed to open trades.
+
+### How to switch it on
+
+```bash
+HYPERAGENT_MODE=paper \
+HYPERAGENT_ENABLED_STRATEGIES=ai_trader \
+HYPERAGENT_ANTHROPIC_API_KEY=sk-ant-api03-... \
+hyperagent
+```
+
+To inspect the input size and worst-case call cost first without calling Claude:
+
+```bash
+HYPERAGENT_MODE=paper hyperagent ai-check
+```
+
+The API key is read **only** from `HYPERAGENT_ANTHROPIC_API_KEY` (ambient `ANTHROPIC_API_KEY`, OAuth subscription tokens `sk-ant-oat*`, admin keys `sk-ant-admin*`, and local Anthropic profiles are refused or ignored), and requests go only to `https://api.anthropic.com`.
+
+### Costs
+- **API spending caps:** hard-capped in code at **$3 per UTC day** and **$90 per UTC month**, persisted to `ai-spending.json` with cross-process file locking. Before every call the worst-case cost (conservative input token estimate at $4/M + full `max_tokens=16000` at $20/M, with `max_retries=0`) is reserved on disk; after the call real `usage` (including cache fields) is booked. A crash mid-call leaves the reservation booked; an unreadable spending or AI state file fails closed.
+- **Reported separately:** expected hourly usage is roughly $50–$60/month in API spend. `hyperagent report` always reports AI calls and API cost separately and never mixes API cost into the paper trading balance.
 
 ---
 
@@ -267,7 +304,7 @@ HYPERAGENT_MODE=paper HYPERAGENT_ENABLED_STRATEGIES=momentum hyperagent
 
 ## Trading Strategies
 
-All five strategies are disabled by default because none made money after fees in replay; set `HYPERAGENT_ENABLED_STRATEGIES` (comma-separated keys: `trend_follower`, `momentum`, `funding_carry`, `volatility_breakout`, `pairs_reversion`) to enable one for testing.
+All strategies are disabled by default because none has a proven edge after fees; set `HYPERAGENT_ENABLED_STRATEGIES` (comma-separated keys: `trend_follower`, `momentum`, `funding_carry`, `volatility_breakout`, `pairs_reversion`, or `ai_trader` in paper mode only) to enable one for testing.
 
 | Strategy | What it does |
 |----------|-------------|
@@ -276,6 +313,7 @@ All five strategies are disabled by default because none made money after fees i
 | **Funding Carry** | Trades against extreme hourly funding. Not hedged, and rarely triggers at default settings |
 | **Volatility Breakout** | 15m Bollinger squeeze, then a breakout confirmed by volume |
 | **Pairs Reversion** | BTC/ETH and SOL/AVAX spread reversion, with the hedge sized by the measured hedge ratio |
+| **AI Trader** | Paper mode only (experimental): hourly Claude decisions inside hard code-enforced guardrails |
 
 A sixth strategy, **Liquidation Cascade**, is in the code but parked: it needs a market-wide liquidation feed, and none is connected.
 
@@ -317,7 +355,8 @@ hyperagent
 | `HYPERAGENT_PAPER_BALANCE` | No | Starting USDC balance for a new paper account (default `100`). Ignored once the paper account exists until `hyperagent paper-reset` |
 | `HL_MAIN_ADDRESS` | Testnet only | Your main wallet address (0x…, public) |
 | `HL_AGENT_PRIVATE_KEY` | Testnet only | Agent wallet private key from Hyperliquid — **never your main key** |
-| `HYPERAGENT_ENABLED_STRATEGIES` | No | Comma-separated strategy keys allowed to open trades (`trend_follower`, `momentum`, `funding_carry`, `volatility_breakout`, `pairs_reversion`). Empty by default — all strategies disabled |
+| `HYPERAGENT_ENABLED_STRATEGIES` | No | Comma-separated strategy keys allowed to open trades (`trend_follower`, `momentum`, `funding_carry`, `volatility_breakout`, `pairs_reversion`, or `ai_trader` in paper mode only). Empty by default — all strategies disabled |
+| `HYPERAGENT_ANTHROPIC_API_KEY` | AI Trader only | Dedicated Anthropic API key for `ai_trader` (paper mode only). Ambient logins, `sk-ant-oat*`, and `sk-ant-admin*` keys are refused |
 | `HYPERAGENT_ENV_FILE` | No | Override config file location |
 | `HYPERAGENT_STATE_FILE` | No | Override where positions and trade history are saved (default `~/.config/hyperagent/state-testnet.json` or `state-paper.json`). The log file, monthly decision records, and `paper-account.json` sit beside it |
 
